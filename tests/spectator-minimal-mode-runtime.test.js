@@ -463,3 +463,506 @@ test("runtime behavior: delayed app mounting picks up minimal mode and clears po
   assert.ok(renderOncePerFrameCalled >= 1, "renderOncePerFrame fallback must have been called");
 });
 
+test("runtime behavior: group cancel button sends application/json body and surfaces errors", async () => {
+  const listeners = new Map();
+  function makeElem(id) {
+    return {
+      id,
+      disabled: false,
+      hidden: false,
+      textContent: "",
+      innerHTML: "",
+      addEventListener: (type, handler) => {
+        if (!listeners.has(id)) listeners.set(id, new Map());
+        if (!listeners.get(id).has(type)) listeners.get(id).set(type, []);
+        listeners.get(id).get(type).push(handler);
+      },
+      trigger: async (type, event = {}) => {
+        const list = listeners.get(id)?.get(type) || [];
+        for (const fn of list) {
+          await fn(event);
+        }
+      }
+    };
+  }
+
+  const elems = new Map([
+    ["external-group-status", makeElem("external-group-status")],
+    ["external-group-claim-count", makeElem("external-group-claim-count")],
+    ["external-group-entries", makeElem("external-group-entries")],
+    ["cancel-external-group", makeElem("cancel-external-group")]
+  ]);
+
+  const fetchCalls = [];
+  const alerts = [];
+  let failNextCancel = false;
+
+  const documentMock = {
+    readyState: "complete",
+    getElementById: (id) => elems.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {}
+  };
+
+  const windowMock = {
+    document: documentMock,
+    console,
+    localStorage: { getItem: () => "en", setItem: () => {} },
+    MazeBenchI18n: { getLanguage: () => "en", isZh: () => false },
+    __EXTERNAL_PLAY_GROUP__: {
+      group_id: "grp-cancel-1",
+      mode: "concurrent",
+      status: "running",
+      entries: [{ entry_id: "e1", status: "running", model_name: "m1", replay_url: "/r/1" }]
+    },
+    alert: (msg) => alerts.push(msg),
+    fetch: async (url, options = {}) => {
+      fetchCalls.push({ url, options });
+      if (url.endsWith("/cancel")) {
+        if (failNextCancel) {
+          return {
+            ok: false,
+            status: 415,
+            json: async () => ({ error: "Unsupported Media Type" })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            group_id: "grp-cancel-1",
+            mode: "concurrent",
+            status: "completed",
+            entries: [{ entry_id: "e1", status: "cancelled", model_name: "m1", replay_url: "/r/1" }]
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => windowMock.__EXTERNAL_PLAY_GROUP__ };
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {}
+  };
+  windowMock.window = windowMock;
+  windowMock.globalThis = windowMock;
+  windowMock.self = windowMock;
+
+  const scriptCode = fs.readFileSync(liveExternalPlayPath, "utf8");
+  vm.runInContext(scriptCode, vm.createContext(windowMock));
+
+  const cancelBtn = elems.get("cancel-external-group");
+  await cancelBtn.trigger("click");
+
+  const cancelCall = fetchCalls.find((c) => c.url.endsWith("/cancel"));
+  assert.ok(cancelCall, "cancel endpoint must be requested");
+  assert.equal(cancelCall.options.method, "POST");
+  assert.equal(cancelCall.options.headers?.["Content-Type"], "application/json");
+  assert.equal(cancelCall.options.body, "{}");
+  assert.equal(elems.get("external-group-status").textContent, "completed");
+  assert.equal(cancelBtn.disabled, false);
+  assert.equal(alerts.length, 0);
+
+  failNextCancel = true;
+  await cancelBtn.trigger("click");
+  assert.equal(alerts.length, 1, "cancel failure must alert user instead of failing silently");
+  assert.match(alerts[0], /Unsupported Media Type/);
+  assert.equal(cancelBtn.disabled, false, "cancel button must re-enable after error");
+});
+
+test("runtime behavior: #summary-json-link intercepts click and downloads authenticated summary Blob", async () => {
+  const { windowMock, documentMock, elements } = createMockSpectatorEnv();
+
+  const summaryListeners = [];
+  const summaryJsonLink = {
+    id: "summary-json-link",
+    addEventListener: (type, handler) => {
+      if (type === "click") summaryListeners.push(handler);
+    }
+  };
+  elements.set("summary-json-link", summaryJsonLink);
+
+  const appendedLinks = [];
+  let clickedDownload = null;
+  documentMock.body = {
+    appendChild: (node) => appendedLinks.push(node)
+  };
+  documentMock.createElement = (tag) => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      href: "",
+      download: "",
+      style: {},
+      click: () => {
+        clickedDownload = { href: node.href, download: node.download };
+      },
+      remove: () => {}
+    };
+    return node;
+  };
+
+  let createdBlobParts = null;
+  let revokedUrls = [];
+  windowMock.Blob = class MockBlob {
+    constructor(parts, opts) {
+      this.parts = parts;
+      this.type = opts?.type;
+      createdBlobParts = parts;
+    }
+  };
+  windowMock.URL = {
+    createObjectURL: () => "blob:mock-summary-url",
+    revokeObjectURL: (u) => revokedUrls.push(u)
+  };
+  const timeoutCallbacks = [];
+  windowMock.setTimeout = (fn) => {
+    timeoutCallbacks.push(fn);
+    return timeoutCallbacks.length;
+  };
+
+  let summaryRequests = 0;
+  let tokenRefreshCalls = 0;
+  windowMock.fetch = async (url, options = {}) => {
+    if (url.endsWith("/viewer-token")) {
+      tokenRefreshCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ viewer_token: `tok-${tokenRefreshCalls}` })
+      };
+    }
+    if (url.endsWith("/summary")) {
+      summaryRequests += 1;
+      const auth = options.headers?.Authorization || "";
+      if (summaryRequests === 1) {
+        assert.notEqual(auth, "", "first summary request should send current token when available");
+        return { ok: false, status: 401, json: async () => ({ error: "expired" }) };
+      }
+      assert.equal(auth, `Bearer tok-${tokenRefreshCalls}`, "retry must use refreshed viewer token");
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ run_id: "test-run-123", outcome: "won", novelty: 73 })
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        status: "running",
+        action_seq: 0,
+        as_of_event_id: 0,
+        base_viewer_state: { v: 1, current_room: "level_HxI", player: { x: 1, y: 1 }, actors: [], gems: [] },
+        current_viewer_state: { v: 1, current_room: "level_HxI", player: { x: 1, y: 1 }, actors: [], gems: [] }
+      })
+    };
+  };
+
+  const scriptCode = fs.readFileSync(liveExternalPlayPath, "utf8");
+  vm.runInContext(scriptCode, vm.createContext(windowMock));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(summaryListeners.length, 1, "#summary-json-link must have click handler bound");
+
+  let prevented = false;
+  await summaryListeners[0]({ preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true, "click handler must prevent default unauthenticated navigation");
+  assert.equal(summaryRequests, 2, "401 must trigger viewerFetch token refresh and retry");
+  assert.deepEqual(clickedDownload, { href: "blob:mock-summary-url", download: "summary.json" });
+  assert.ok(createdBlobParts && JSON.parse(createdBlobParts[0]).novelty === 73);
+
+  for (const cb of timeoutCallbacks) cb();
+  assert.deepEqual(revokedUrls, ["blob:mock-summary-url"], "blob URL must be revoked after download");
+
+  // Second click should reuse cached currentSummaryData without extra network requests
+  await summaryListeners[0]({ preventDefault: () => {} });
+  assert.equal(summaryRequests, 2, "cached currentSummaryData should be reused on subsequent downloads");
+});
+
+test("runtime behavior: showSummaryModal renews expired viewerToken via viewerFetch on 401", async () => {
+  const { windowMock, elements } = createMockSpectatorEnv();
+  elements.get("action-feed-list").replaceChildren = () => {};
+  elements.set("external-status-pill", {
+    id: "external-status-pill",
+    textContent: "",
+    className: ""
+  });
+
+  let tokenIssueCount = 0;
+  let summaryAttempts = 0;
+  windowMock.fetch = async (url, options = {}) => {
+    if (url.endsWith("/viewer-token")) {
+      tokenIssueCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ viewer_token: `renewed-tok-${tokenIssueCount}` })
+      };
+    }
+    if (url.endsWith("/snapshot")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "won",
+          action_seq: 0,
+          as_of_event_id: 0,
+          base_viewer_state: { v: 1, current_room: "level_HxI", player: { x: 1, y: 1 }, actors: [], gems: [] },
+          current_viewer_state: { v: 1, current_room: "level_HxI", player: { x: 1, y: 1 }, actors: [], gems: [] }
+        })
+      };
+    }
+    if (url.endsWith("/summary")) {
+      summaryAttempts += 1;
+      if (summaryAttempts === 1) {
+        return { ok: false, status: 401, json: async () => ({ error: "token expired" }) };
+      }
+      assert.equal(options.headers?.Authorization, `Bearer renewed-tok-${tokenIssueCount}`);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          outcome: "won",
+          elapsed_seconds: 95,
+          actions_total: 42,
+          gems_collected: 7,
+          rooms_visited: 4,
+          declared_cli: "test-cli"
+        })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  const scriptCode = fs.readFileSync(liveExternalPlayPath, "utf8");
+  vm.runInContext(scriptCode, vm.createContext(windowMock));
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(summaryAttempts, 2, "showSummaryModal must retry /summary after refreshing viewer token on 401");
+  assert.equal(tokenIssueCount, 2, "viewer token must be obtained initially and refreshed once on 401");
+  assert.equal(elements.get("summary-actions").textContent, 42);
+  assert.equal(elements.get("summary-gems").textContent, 7);
+  assert.equal(elements.get("summary-rooms").textContent, 4);
+  assert.equal(elements.get("summary-overlay").hidden, false);
+});
+
+test("runtime behavior: leaderboard onLanguageSwitch does not throw and heatmap pre-parses/strides long trajectories", async () => {
+  const leaderboardPath = path.join(rootDir, "public", "ai-leaderboard.js");
+  const scriptCode = fs.readFileSync(leaderboardPath, "utf8");
+
+  const docListeners = new Map();
+  const elemMap = new Map();
+  function makeNode(selectorKey) {
+    const attrs = new Map();
+    const classes = new Set();
+    return {
+      selectorKey,
+      hidden: false,
+      textContent: "",
+      innerHTML: "",
+      value: 0,
+      min: 0,
+      max: 0,
+      dataset: {},
+      style: { setProperty: () => {} },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c)
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) || null,
+      addEventListener: () => {},
+      replaceChildren: (...children) => {
+        elemMap.get(selectorKey)._children = children;
+      },
+      append: () => {},
+      getBoundingClientRect: () => ({ width: 320, height: 150 }),
+      getContext: () => ({
+        scale: () => {},
+        clearRect: () => {},
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        closePath: () => {},
+        stroke: () => {},
+        fill: () => {},
+        fillText: () => {},
+        arc: () => {},
+        save: () => {},
+        restore: () => {},
+        createLinearGradient: () => ({ addColorStop: () => {} })
+      })
+    };
+  }
+
+  for (const id of [
+    "#bar-title",
+    "#leaderboard-bars",
+    "#leaderboard-empty",
+    "#run-detail",
+    "#run-detail-empty",
+    "#run-detail-content",
+    "#diag-model-title",
+    "#diag-badges",
+    "#diag-rooms",
+    "#diag-gems",
+    "#diag-moves",
+    "#diag-actions",
+    "#diag-actions-label",
+    "#diag-status",
+    "#diag-rooms-badge",
+    "#diag-gems-badge",
+    "#diag-novelty-badge",
+    "#diag-rooms-canvas",
+    "#diag-gems-canvas",
+    "#diag-novelty-canvas",
+    "#diag-unique-cells",
+    "#diag-source-link",
+    "#diag-heatmap-container",
+    "#diag-play-btn",
+    "#diag-scrubber",
+    "#diag-step-counter"
+  ]) {
+    elemMap.set(id, makeNode(id));
+  }
+
+  let lang = "zh";
+  const intervals = new Map();
+  let nextTimerId = 1;
+
+  const longTrajectory = Array.from({ length: 10000 }, (_, i) => ({
+    seq: i + 1,
+    room: i % 2 === 0 ? "level_HxI" : "level_IxI",
+    x: i % 16,
+    y: Math.floor(i / 16) % 16
+  }));
+
+  const documentMock = {
+    readyState: "complete",
+    querySelector: (sel) => {
+      for (const part of sel.split(",").map((s) => s.trim())) {
+        if (elemMap.has(part)) return elemMap.get(part);
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+    createElement: (tag) => makeNode(`created-${tag}`),
+    addEventListener: (type, handler) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(handler);
+    }
+  };
+
+  const windowMock = {
+    document: documentMock,
+    console,
+    devicePixelRatio: 1,
+    localStorage: { getItem: () => lang, setItem: () => {} },
+    i18n: {
+      isZh: () => lang === "zh",
+      getLanguage: () => lang,
+      t: (k) => k,
+      applyI18n: () => {}
+    },
+    MazeBenchI18n: {
+      isZh: () => lang === "zh",
+      getLanguage: () => lang
+    },
+    addEventListener: () => {},
+    setInterval: (fn, ms) => {
+      const id = nextTimerId++;
+      intervals.set(id, { fn, ms, cleared: false });
+      return id;
+    },
+    clearInterval: (id) => {
+      const entry = intervals.get(id);
+      if (entry) entry.cleared = true;
+    },
+    fetch: async (url) => {
+      if (url === "/api/agent/leaderboard") {
+        return {
+          ok: true,
+          json: async () => ({
+            standard: {
+              by_gems: {
+                per_model: [
+                  {
+                    id: "ext-lb-1",
+                    model_name: "demo-model",
+                    room_count: 2,
+                    gem_count: 1,
+                    room_percentage: 1,
+                    gem_percentage: 2,
+                    moves: 10000,
+                    max_actions: 10000,
+                    status: "finished",
+                    url: "/external-play/ext-lb-1"
+                  }
+                ],
+                all_runs: []
+              },
+              by_rooms: { per_model: [], all_runs: [] }
+            }
+          })
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          turns: 10000,
+          room_count: 2,
+          gem_count: 1,
+          unique_cells: 512,
+          trajectory: longTrajectory
+        })
+      };
+    }
+  };
+  windowMock.window = windowMock;
+  windowMock.globalThis = windowMock;
+  windowMock.self = windowMock;
+
+  vm.runInContext(scriptCode, vm.createContext(windowMock));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.match(elemMap.get("#bar-title").textContent, /收集最多宝石/);
+  assert.match(elemMap.get("#diag-heatmap-container").innerHTML, /<svg /);
+  assert.match(elemMap.get("#diag-step-counter").textContent, /10000 \/ 10000/);
+
+  // Language switch must not throw TypeError (previously accessed non-existent state.runs)
+  lang = "en";
+  for (const evt of ["languagechange", "mazebench:langchange"]) {
+    const handlers = docListeners.get(evt) || [];
+    assert.ok(handlers.length >= 1, `must listen for ${evt}`);
+    assert.doesNotThrow(() => {
+      for (const h of handlers) h();
+    }, `${evt} handler must not throw`);
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(elemMap.get("#bar-title").textContent, "GEMS COLLECTED");
+  assert.equal(elemMap.get("#diag-status").textContent, "FINISHED");
+
+  // Long trajectory playback must stride > 1 step per 60ms frame and finish cleanly
+  const playBtn = elemMap.get("#diag-play-btn");
+  assert.equal(typeof playBtn.onclick, "function");
+  playBtn.onclick();
+  const activeTimer = Array.from(intervals.values()).find((t) => !t.cleared && t.ms === 60);
+  assert.ok(activeTimer, "play button should start 60ms playback timer");
+
+  activeTimer.fn();
+  const stepAfterOneTick = Number(elemMap.get("#diag-scrubber").value);
+  assert.ok(stepAfterOneTick > 1, `expected stride > 1 for 10000-step trajectory, got ${stepAfterOneTick}`);
+
+  let guard = 0;
+  while (!activeTimer.cleared && guard < 400) {
+    activeTimer.fn();
+    guard += 1;
+  }
+  assert.equal(activeTimer.cleared, true, "long trajectory playback must complete within 400 frames");
+  assert.equal(Number(elemMap.get("#diag-scrubber").value), 10000);
+});
+
+

@@ -77,3 +77,44 @@ test("external-play.css defines .playback-btn--toggle styles for normal, active,
     assert.match(css, /\.playback-btn--toggle\.is-active:hover/, "must define active hover state");
   }
 });
+
+test("templates remove blocking Google Fonts, preserve #summary-json-link, and align novelty copy to 50 moves", () => {
+  const pageChromeSource = fs.readFileSync(path.resolve(__dirname, "../server/page-chrome.js"), "utf8");
+  const pagesSource = fs.readFileSync(path.resolve(__dirname, "../server/pages.js"), "utf8");
+  const i18nSource = fs.readFileSync(path.resolve(__dirname, "../public/i18n.js"), "utf8");
+
+  for (const [label, content] of [
+    ["server/page-chrome.js", pageChromeSource],
+    ["server/pages.js", pagesSource]
+  ]) {
+    assert.doesNotMatch(content, /fonts\.googleapis\.com/, `${label} must not include blocking Google Fonts CSS`);
+    assert.doesNotMatch(content, /fonts\.gstatic\.com/, `${label} must not include Google Fonts preconnect`);
+  }
+
+  assert.match(
+    pagesSource,
+    /id="diag-novelty-category" data-i18n="lb_category_novelty">ROLLING AVERAGE OVER THE LAST 50 MOVES<\/span>/,
+    "leaderboard SSR novelty caption must align to 50 moves"
+  );
+  assert.match(
+    pagesSource,
+    /<option value="last-100" selected>Last 100 moves<\/option>/,
+    "native agent-run Last 100 moves option must remain intact"
+  );
+  assert.match(i18nSource, /lb_category_novelty:\s*"过去 50 步滑动平均"/);
+  assert.match(i18nSource, /lb_category_novelty:\s*"ROLLING AVERAGE OVER THE LAST 50 MOVES"/);
+
+  const { renderExternalPlayRunPage } = createPageRenderer({
+    getGame: () => ({ id: "maze" }),
+    getLevel: () => ({ id: "level_HxI" }),
+    getLevelState: () => ({ width: 10, height: 10 }),
+    worldMaps: { defaultLevelIdForGame: () => "level_HxI" }
+  });
+  const html = renderExternalPlayRunPage({
+    runId: "ext-test-123",
+    status: "running",
+    startedAt: "2026-09-03T10:00:00.000Z",
+    maxActions: 256
+  });
+  assert.ok(html.includes('id="summary-json-link"'), "spectator page must preserve #summary-json-link");
+});

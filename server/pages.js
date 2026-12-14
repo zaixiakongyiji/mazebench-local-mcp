@@ -252,9 +252,6 @@ function createPageRenderer({
     <title>${escapeHtml(title)}</title>
     <meta name="theme-color" content="#070811">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <script type="importmap">{"imports":{"three":"/vendor/three.module.js"}}</script>
     <link rel="stylesheet" href="/styles.css">
     <link rel="stylesheet" href="/site.css">
@@ -463,9 +460,6 @@ function createPageRenderer({
     <title>${escapeHtml(title)}</title>
     <meta name="theme-color" content="#070811">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <script type="importmap">{"imports":{"three":"/vendor/three.module.js"}}</script>
     ${includeRuntimeStyles ? '<link rel="stylesheet" href="/styles.css">' : ""}
     <link rel="stylesheet" href="/site.css">
@@ -1693,9 +1687,6 @@ args = ["mcp"]</code></pre>
     <title>External Play Spectator — ${escapeHtml(run.runId)}</title>
     <meta name="theme-color" content="#070811">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <script type="importmap">{"imports":{"three":"/vendor/three.module.js"}}</script>
     <link rel="stylesheet" href="/styles.css">
     <link rel="stylesheet" href="/site.css">
@@ -1960,7 +1951,7 @@ args = ["mcp"]</code></pre>
                     <div class="diag-card-title-group">
                       <span class="diag-card-icon">✨</span>
                       <div>
-                        <span class="diag-card-category" id="diag-novelty-category" data-i18n="lb_category_novelty">ROLLING AVERAGE OVER THE LAST 100 MOVES</span>
+                        <span class="diag-card-category" id="diag-novelty-category" data-i18n="lb_category_novelty">ROLLING AVERAGE OVER THE LAST 50 MOVES</span>
                         <h4 class="diag-card-title" data-i18n="lb_novelty_title">Board-state novelty</h4>
                       </div>
                     </div>
