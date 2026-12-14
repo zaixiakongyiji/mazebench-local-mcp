@@ -432,6 +432,7 @@ const bundleSchema = {
         "rooms_visited": { "type": "integer", "minimum": 0 },
         "rooms_total": { "type": "integer", "minimum": 0 },
         "actions_total": { "type": "integer", "minimum": 0 },
+        "novelty": { "type": "integer", "minimum": 0, "maximum": 100 },
         "declared_cli": { "type": "string", "maxLength": 128 },
         "declared_model": { "type": ["string", "null"], "maxLength": 128 },
         "group_id": { "type": "string", "pattern": "^grp-[0-9a-fA-F-]+$" },
