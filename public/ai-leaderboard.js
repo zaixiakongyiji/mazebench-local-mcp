@@ -56,6 +56,10 @@
     elements.diagMoves = document.querySelector("#diag-moves");
     elements.diagActions = document.querySelector("#diag-actions");
     elements.diagActionsLabel = document.querySelector("#diag-actions-label");
+    elements.diagTokensCard = document.querySelector("#diag-tokens-card");
+    elements.diagTokens = document.querySelector("#diag-tokens");
+    elements.diagCostCard = document.querySelector("#diag-cost-card");
+    elements.diagCost = document.querySelector("#diag-cost");
     elements.diagStatus = document.querySelector("#diag-status");
     elements.diagRoomsBadge = document.querySelector("#diag-rooms-badge");
     elements.diagGemsBadge = document.querySelector("#diag-gems-badge");
@@ -89,6 +93,25 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  // 紧凑格式化 Token 数量与预估费用
+  function formatCompactTokens(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return "0";
+    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(n % 1_000_000_000 === 0 ? 0 : 2)}B`;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 2)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1)}K`;
+    return String(Math.round(n));
+  }
+
+  function formatCostUsd(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return null;
+    if (n === 0) return "~$0.00";
+    if (n < 0.01) return `~$${n.toFixed(4)}`;
+    return `~$${n.toFixed(2)}`;
   }
 
   function updateFilterIndicators() {
@@ -159,7 +182,7 @@
 
   function getActiveEntries() {
     if (!state.data) return [];
-    const scopeData = state.data[state.scope] || { by_rooms: { per_model: [], all_runs: [] }, by_gems: { per_model: [], all_runs: [] } };
+    const scopeData = state.data?.[state.scope] || { by_rooms: { per_model: [], all_runs: [] }, by_gems: { per_model: [], all_runs: [] } };
     const dimension = state.metric === "rooms" ? scopeData.by_rooms : scopeData.by_gems;
     return (dimension && dimension[state.agg]) || [];
   }
@@ -255,11 +278,26 @@
     const configSmall = document.createElement("small");
     const metaParts = [];
     if (entry.harness) metaParts.push(entry.harness);
-    if (entry.is_time_limited && entry.duration_ms) {
+    const isTokenLimited = Boolean(entry.is_token_limited || entry.max_tokens);
+    const tokensUsed = entry.tokens_used ?? entry.token_usage?.total_tokens ?? null;
+    const estCost = entry.estimated_cost_usd ?? entry.token_usage?.estimated_cost_usd ?? null;
+    // 显式三态预算标签（token / time / actions）
+    if (isTokenLimited) {
+      const budgetLabel = entry.limit_label || formatCompactTokens(entry.max_tokens);
+      if (tokensUsed != null) {
+        metaParts.push(`🪙 ${formatCompactTokens(tokensUsed)} / ${budgetLabel}`);
+      } else {
+        metaParts.push(`🪙 ${budgetLabel}`);
+      }
+    } else if (entry.is_time_limited && entry.duration_ms) {
       const mins = Math.round(Number(entry.duration_ms) / 60000);
       metaParts.push(mins >= 1 ? `⏱️ ${mins}m` : `⏱️ ${Math.round(Number(entry.duration_ms) / 1000)}s`);
     } else if (entry.max_actions && state.scope !== "standard" && entry.max_actions !== 256) {
       metaParts.push(`🎯 ${entry.max_actions}`);
+    }
+    const costStr = formatCostUsd(estCost);
+    if (costStr) {
+      metaParts.push(costStr);
     }
     if (entry.elapsed_seconds) {
       const elapsedMin = Math.round(Number(entry.elapsed_seconds) / 60);
@@ -490,7 +528,8 @@
 
   function drawMiniCharts(diag) {
     if (!diag) return;
-    const maxMoves = Math.max(1, diag.turns || diag.max_actions || 256);
+    const isTokenDiag = Boolean(diag.is_token_limited || diag.max_tokens);
+    const maxMoves = Math.max(1, diag.turns || (isTokenDiag ? 1 : (diag.max_actions || 256)));
 
     // 1. Rooms visited (图 1: 阶梯折线，y轴起点为 1)
     const rooms = Math.max(1, diag.room_count || 1);
@@ -830,11 +869,23 @@
       `;
     }
 
+    const isTokenLimited = Boolean(entry.is_token_limited || entry.max_tokens);
+    const entryTokenUsage = entry.token_usage || null;
+    const entryTokensUsed = entry.tokens_used ?? entryTokenUsage?.total_tokens ?? null;
+    const entryCostUsd = entry.estimated_cost_usd ?? entryTokenUsage?.estimated_cost_usd ?? null;
+
     if (elements.diagRooms) elements.diagRooms.textContent = entry.room_count || 1;
     if (elements.diagGems) elements.diagGems.textContent = entry.gem_count || 0;
     if (elements.diagMoves) elements.diagMoves.textContent = Number(entry.turns ?? entry.moves ?? 0).toLocaleString();
     if (elements.diagActions) {
-      if (entry.is_time_limited && entry.duration_ms) {
+      if (isTokenLimited) {
+        const tokenLabel = entry.limit_label || formatCompactTokens(entry.max_tokens);
+        elements.diagActions.textContent = `🪙 ${tokenLabel}`;
+        if (elements.diagActionsLabel) {
+          elements.diagActionsLabel.dataset.i18n = "lb_token_limit";
+          elements.diagActionsLabel.textContent = isZh() ? "Token 限制" : "TOKEN BUDGET";
+        }
+      } else if (entry.is_time_limited && entry.duration_ms) {
         const mins = Math.round(Number(entry.duration_ms) / 60000);
         elements.diagActions.textContent = mins >= 1 ? `${mins}m limit` : `${Math.round(Number(entry.duration_ms) / 1000)}s limit`;
         if (elements.diagActionsLabel) {
@@ -849,6 +900,28 @@
         }
       }
     }
+
+    // 更新诊断面板的 Token 消耗与预估费用卡片（空值保护）
+    function syncDiagTokenCards(maxTok, tokUsed, costUsd) {
+      const hasTok = Boolean(maxTok || tokUsed != null);
+      const hasCost = costUsd != null;
+      if (elements.diagTokensCard && elements.diagTokens) {
+        elements.diagTokensCard.hidden = !hasTok;
+        if (hasTok) {
+          elements.diagTokens.textContent = tokUsed != null
+            ? (maxTok ? `${formatCompactTokens(tokUsed)} / ${formatCompactTokens(maxTok)}` : formatCompactTokens(tokUsed))
+            : `0 / ${formatCompactTokens(maxTok)}`;
+        }
+      }
+      if (elements.diagCostCard && elements.diagCost) {
+        elements.diagCostCard.hidden = !(hasTok || hasCost);
+        if (hasTok || hasCost) {
+          elements.diagCost.textContent = formatCostUsd(costUsd) || (isZh() ? "暂无定价" : "N/A");
+        }
+      }
+    }
+    syncDiagTokenCards(entry.max_tokens || null, entryTokensUsed, entryCostUsd);
+
     if (elements.diagStatus) {
       const rawStatus = (entry.status || (entry.complete ? "FINISHED" : "ACTIVE")).toUpperCase();
       if (isZh()) {
@@ -869,7 +942,9 @@
     if (elements.selectedGems) elements.selectedGems.textContent = `${entry.gem_count} / ${entry.gem_total || 90}`;
     if (elements.selectedMoves) elements.selectedMoves.textContent = `${Number(entry.moves ?? entry.turns ?? 0).toLocaleString()}`;
     if (elements.selectedActions) {
-      if (entry.is_time_limited && entry.duration_ms) {
+      if (isTokenLimited) {
+        elements.selectedActions.textContent = `🪙 ${entry.limit_label || formatCompactTokens(entry.max_tokens)}`;
+      } else if (entry.is_time_limited && entry.duration_ms) {
         const mins = Math.round(Number(entry.duration_ms) / 60000);
         elements.selectedActions.textContent = mins >= 1 ? `${mins}m limit` : `${Math.round(Number(entry.duration_ms) / 1000)}s limit`;
       } else {
@@ -895,6 +970,19 @@
         if (diag.turns != null && elements.diagMoves) {
           elements.diagMoves.textContent = Number(diag.turns).toLocaleString();
         }
+        const diagMaxTok = diag.max_tokens ?? entry.max_tokens ?? null;
+        const diagTokUsed = diag.token_usage?.total_tokens ?? entryTokensUsed;
+        const diagCostUsd = diag.token_usage?.estimated_cost_usd ?? entryCostUsd;
+        if (diag.is_token_limited || diagMaxTok) {
+          if (elements.diagActions) {
+            elements.diagActions.textContent = `🪙 ${entry.limit_label || formatCompactTokens(diagMaxTok)}`;
+          }
+          if (elements.diagActionsLabel) {
+            elements.diagActionsLabel.dataset.i18n = "lb_token_limit";
+            elements.diagActionsLabel.textContent = isZh() ? "Token 限制" : "TOKEN BUDGET";
+          }
+        }
+        syncDiagTokenCards(diagMaxTok, diagTokUsed, diagCostUsd);
         if (elements.diagUniqueCells) {
           const count = diag.unique_cells || diag.trajectory?.length || 0;
           elements.diagUniqueCells.textContent = isZh()

@@ -461,6 +461,310 @@ async function runBrowserTest() {
     assert.equal(pageErrors.length, 0, pageErrors.join("\n"));
     await longPage.close();
 
+    // 10. 测试 Token 限制创建表单、预设按钮隔离、托管 Pi 启动器（route stub 兼容无 pi 的 CI）、实时 token_usage SSE HUD、Pi 停机与 token_limit 结算弹窗
+    console.log("  [Step 10] Testing Token Limit form, Pi launcher stub, live token_usage SSE HUD, and token_limit summary modal...");
+    const tokenLandingPage = await context.newPage();
+    const tokenLandingErrors = [];
+    tokenLandingPage.on("pageerror", (err) => tokenLandingErrors.push(err.message));
+
+    let capturedCreatePayload = null;
+    let capturedPiLaunchPayload = null;
+    await tokenLandingPage.route("**/api/external-play/pi/models*", async (route) => {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          available: true,
+          pi_version: "0.99.0-stub",
+          models: [
+            {
+              id: "google-ai-ultra/gemini-3.5-flash-lite",
+              provider: "google-ai-ultra",
+              model_id: "gemini-3.5-flash-lite",
+              context: 1000000,
+              max_out: 65536,
+              thinking: true,
+              images: true,
+              pricing_source: "catalog",
+              api_pricing: {
+                model: "gemini-3.5-flash-lite",
+                provider: "google",
+                input: 0.3,
+                output: 2.5,
+                cache_read: 0.03,
+                cache_write: 0
+              }
+            }
+          ]
+        })
+      });
+    });
+    await tokenLandingPage.route("**/api/external-play/runs", async (route) => {
+      if (route.request().method() === "POST") {
+        capturedCreatePayload = JSON.parse(route.request().postData() || "{}");
+        return route.fulfill({
+          status: 201,
+          contentType: "application/json",
+          body: JSON.stringify({ run_id: "ext-stub-token-run", status: "armed", max_tokens: capturedCreatePayload.max_tokens })
+        });
+      }
+      return route.continue();
+    });
+    await tokenLandingPage.route("**/api/external-play/pi/launch", async (route) => {
+      capturedPiLaunchPayload = JSON.parse(route.request().postData() || "{}");
+      return route.fulfill({
+        status: 201,
+        contentType: "application/json",
+        body: JSON.stringify({
+          target_type: capturedPiLaunchPayload.target_type,
+          target_id: capturedPiLaunchPayload.target_id,
+          launched: [{ runner_id: "pi-runner-stub-1", status: "starting" }]
+        })
+      });
+    });
+    await tokenLandingPage.route("**/external-play/ext-stub-token-run", async (route) => {
+      return route.fulfill({ status: 200, contentType: "text/html", body: "<!DOCTYPE html><html><body>stub redirected</body></html>" });
+    });
+
+    await tokenLandingPage.goto(`http://127.0.0.1:${port}/external-play`, { waitUntil: "domcontentloaded" });
+
+    // 验证时间预设与 Token 预设互不清除激活样式
+    await tokenLandingPage.click("#mode-opt-time");
+    await tokenLandingPage.click('.preset-btn[data-seconds="300"]');
+    assert.equal(await tokenLandingPage.$eval("#ext-time-limit", (el) => el.value), "300");
+
+    await tokenLandingPage.click("#mode-opt-tokens");
+    assert.equal(await tokenLandingPage.$eval("#ext-token-limit", (el) => el.value), "200000000", "Token Limit 默认应为 200M");
+    await tokenLandingPage.click('.preset-btn[data-tokens="50000000"]');
+    assert.equal(await tokenLandingPage.$eval("#ext-token-limit", (el) => el.value), "50000000");
+
+    // 切回时间面板确认 300s 预设样式未被 Token 预设点击清掉
+    const timePresetStillHighlighted = await tokenLandingPage.$eval(
+      '.preset-btn[data-seconds="300"]',
+      (el) => el.classList.contains("is-active")
+    );
+    assert.equal(timePresetStillHighlighted, true, "点击 data-tokens 预设不得清除 data-seconds 预设激活样式");
+
+    // 开启本机 Pi 启动器并验证模型列表、参考单价提示与多席位联动
+    await tokenLandingPage.check("#ext-pi-enable");
+    await tokenLandingPage.waitForSelector('#ext-pi-seats select[data-pi-field="model"]', { timeout: 5000 });
+    const pricingHintText = await tokenLandingPage.$eval('[data-pi-pricing-hint="0"]', (el) => el.textContent);
+    assert.ok(pricingHintText.includes("0.3") && pricingHintText.includes("2.5"), `应展示参考 API 单价，实际: ${pricingHintText}`);
+
+    // 切换并发模式 count=3，验证渲染 3 个席位配置行后再切回单模型
+    await tokenLandingPage.click('label.session-type-option:has(input[value="concurrent"])');
+    await tokenLandingPage.fill("#ext-group-count", "3");
+    assert.equal(await tokenLandingPage.locator("#ext-pi-seats .pi-seat-card").count(), 3, "并发模式应渲染 3 个 Pi 席位行");
+    await tokenLandingPage.click('label.session-type-option:has(input[value="single"])');
+    assert.equal(await tokenLandingPage.locator("#ext-pi-seats .pi-seat-card").count(), 1, "单模型模式应渲染 1 个 Pi 席位行");
+
+    // 提交表单并验证 snake_case 请求体
+    await Promise.all([
+      tokenLandingPage.waitForURL("**/external-play/ext-stub-token-run", { timeout: 5000 }),
+      tokenLandingPage.click("#create-ext-run-btn")
+    ]);
+    assert.deepEqual(capturedCreatePayload, { max_tokens: 50000000 }, "Token 模式提交体应仅包含 max_tokens");
+    assert.equal(capturedPiLaunchPayload?.target_type, "run");
+    assert.equal(capturedPiLaunchPayload?.target_id, "ext-stub-token-run");
+    assert.equal(capturedPiLaunchPayload?.seats?.length, 1);
+    assert.equal(capturedPiLaunchPayload?.seats?.[0]?.model, "google-ai-ultra/gemini-3.5-flash-lite");
+    assert.equal(tokenLandingErrors.length, 0, tokenLandingErrors.join("\n"));
+    await tokenLandingPage.close();
+
+    // 观战页实时 token_usage SSE 更新、started 不抬高 lastEventId、Pi 停机按钮 JSON 请求体与 token_limit 结算弹窗
+    const tokenSpecPage = await context.newPage();
+    const tokenSpecErrors = [];
+    tokenSpecPage.on("pageerror", (err) => tokenSpecErrors.push(err.message));
+
+    const specPrefix = `/api/external-play/runs/${run9.runId}`;
+    let tokenSseCalls = 0;
+    let secondSseAfterId = null;
+    let releaseEndedSse = null;
+    const endedSseGate = new Promise((resolve) => {
+      releaseEndedSse = resolve;
+    });
+    let piStopCaptured = null;
+    let piRunnerStatus = "running";
+
+    await tokenSpecPage.route("**/api/external-play/pi/runners*", async (route) => {
+      const req = route.request();
+      const u = new URL(req.url());
+      if (req.method() === "POST" && u.pathname.endsWith("/stop")) {
+        piStopCaptured = {
+          contentType: req.headers()["content-type"] || "",
+          body: req.postData() || ""
+        };
+        piRunnerStatus = "stopped";
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ stopped: true, runner_id: "pi-runner-spec-1" })
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          runners: [
+            {
+              runner_id: "pi-runner-spec-1",
+              run_id: run9.runId,
+              group_id: null,
+              model: "google-ai-ultra/gemini-3.5-flash-lite",
+              model_name: "gemini-3.5-flash-lite",
+              thinking: "low",
+              status: piRunnerStatus
+            }
+          ]
+        })
+      });
+    });
+
+    await tokenSpecPage.route("**/api/external-play/runs/**", async (route) => {
+      const u = new URL(route.request().url());
+      if (u.pathname === `${specPrefix}/snapshot`) {
+        return route.fulfill({
+          json: {
+            base_viewer_state: run9.baseViewerState,
+            current_viewer_state: run9.currentViewerState,
+            action_seq: 0,
+            as_of_event_id: 0,
+            status: "armed",
+            started_at: null,
+            max_actions: null,
+            max_tokens: 200000000,
+            token_usage: null,
+            visited_levels: ["level_HxI"]
+          }
+        });
+      }
+      if (u.pathname === `${specPrefix}/events`) {
+        tokenSseCalls += 1;
+        if (tokenSseCalls === 1) {
+          // 刻意让 started 与首条 token_usage 同为 id: 1，验证 started 不抬高 lastEventId
+          const startedPayload = JSON.stringify({
+            type: "started",
+            started_at: new Date().toISOString(),
+            max_tokens: 200000000
+          });
+          const tokenPayload = JSON.stringify({
+            event_id: 1,
+            type: "token_usage",
+            max_tokens: 200000000,
+            token_usage: {
+              total_tokens: 195000000,
+              input_tokens: 100000000,
+              cached_input_tokens: 50000000,
+              cache_write_tokens: 0,
+              output_tokens: 45000000,
+              reasoning_tokens: 10000000,
+              turns: 12,
+              compactions: 0,
+              zero_usage_turns: 0,
+              consecutive_zero_usage_turns: 0,
+              zero_usage_warning: false,
+              estimated_cost_usd: 12.34,
+              pricing_source: "catalog",
+              api_pricing: {
+                model: "gemini-3.5-flash-lite",
+                provider: "google",
+                input: 0.3,
+                output: 2.5,
+                cache_read: 0.03,
+                cache_write: 0
+              }
+            }
+          });
+          return route.fulfill({
+            status: 200,
+            contentType: "text/event-stream",
+            body: `event: started\nid: 1\ndata: ${startedPayload}\n\nevent: token_usage\nid: 1\ndata: ${tokenPayload}\n\n`
+          });
+        }
+        secondSseAfterId = u.searchParams.get("after_event_id");
+        await endedSseGate;
+        const endedPayload = JSON.stringify({
+          event_id: 2,
+          type: "ended",
+          outcome: "token_limit",
+          summary: {
+            summary_schema_version: 1,
+            run_id: run9.runId,
+            outcome: "token_limit",
+            is_partial: false,
+            started_at: new Date(Date.now() - 42000).toISOString(),
+            ended_at: new Date().toISOString(),
+            elapsed_seconds: 42,
+            actions_total: 5,
+            gems_collected: 2,
+            rooms_visited: 3,
+            declared_cli: "pi-runner",
+            max_tokens: 200000000,
+            token_usage: {
+              total_tokens: 200000000,
+              input_tokens: 105000000,
+              cached_input_tokens: 50000000,
+              cache_write_tokens: 0,
+              output_tokens: 45000000,
+              reasoning_tokens: 10000000,
+              turns: 13,
+              compactions: 0,
+              zero_usage_turns: 0,
+              consecutive_zero_usage_turns: 0,
+              zero_usage_warning: false,
+              estimated_cost_usd: 12.5,
+              pricing_source: "catalog"
+            }
+          }
+        });
+        return route.fulfill({
+          status: 200,
+          contentType: "text/event-stream",
+          body: `event: ended\nid: 2\ndata: ${endedPayload}\n\n`
+        });
+      }
+      return route.continue();
+    });
+
+    await tokenSpecPage.goto(`http://127.0.0.1:${port}/external-play/${encodeURIComponent(run9.runId)}`, { waitUntil: "domcontentloaded" });
+    await tokenSpecPage.waitForFunction(
+      () => document.getElementById("spectator-token-val")?.textContent.includes("195M"),
+      { timeout: 5000 }
+    );
+    const liveTokenHudText = await tokenSpecPage.$eval("#spectator-token-val", (el) => el.textContent);
+    assert.ok(liveTokenHudText.includes("195M / 200M"), `Token HUD 应展示 195M / 200M，实际: ${liveTokenHudText}`);
+    assert.ok(liveTokenHudText.includes("$12.34"), `Token HUD 应展示预估费用 ~$12.34，实际: ${liveTokenHudText}`);
+    const hasWarningClass = await tokenSpecPage.$eval("#spectator-token-hud", (el) => el.classList.contains("is-warning"));
+    assert.equal(hasWarningClass, true, "剩余 <= 5% 时 Token HUD 应进入警告样式");
+
+    // 验证托管 Pi 状态徽标与停止按钮（强制带 application/json 与 "{}"）
+    await tokenSpecPage.waitForSelector("#spectator-pi-stop-btn:not([hidden])", { timeout: 5000 });
+    await tokenSpecPage.click("#spectator-pi-stop-btn");
+    await tokenSpecPage.waitForFunction(
+      () => document.getElementById("spectator-pi-status-text")?.textContent.includes("stopped"),
+      { timeout: 5000 }
+    );
+    assert.ok(piStopCaptured, "点击停止 Pi 按钮应调用停机接口");
+    assert.ok(piStopCaptured.contentType.includes("application/json"), `停机接口必须带 application/json，实际: ${piStopCaptured.contentType}`);
+    assert.equal(piStopCaptured.body, "{}", "停机接口请求体必须为 {}");
+
+    // 放行第 2 次 SSE，验证 token_limit 结算弹窗展示 Token 与费用
+    releaseEndedSse();
+    await tokenSpecPage.waitForFunction(() => !document.getElementById("summary-overlay")?.hidden, { timeout: 8000 });
+    assert.equal(secondSseAfterId, "1", "重连 SSE 的 after_event_id 应为 1（首条 token_usage 事件）");
+
+    const tokenOutcomeText = await tokenSpecPage.$eval("#summary-outcome", (el) => el.textContent.trim());
+    assert.ok(
+      ["达到 Token 上限", "Token Limit", "TOKEN_LIMIT"].includes(tokenOutcomeText),
+      `结算弹窗应正确本地化 token_limit，实际: ${tokenOutcomeText}`
+    );
+    const summaryTokensText = await tokenSpecPage.$eval("#summary-tokens", (el) => el.textContent.trim());
+    assert.ok(summaryTokensText.includes("200M / 200M"), `结算弹窗应展示 200M / 200M，实际: ${summaryTokensText}`);
+    const summaryCostText = await tokenSpecPage.$eval("#summary-cost", (el) => el.textContent.trim());
+    assert.ok(summaryCostText.includes("$12.50"), `结算弹窗应展示 ~$12.50，实际: ${summaryCostText}`);
+    assert.equal(tokenSpecErrors.length, 0, tokenSpecErrors.join("\n"));
+    await tokenSpecPage.close();
+
     console.log("Playwright E2E browser test PASSED!");
   } finally {
     if (mcpProc) {

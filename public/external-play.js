@@ -29,6 +29,84 @@
       .replaceAll("'", "&#039;");
   }
 
+  // 紧凑格式化 Token 数量（例如 200000000 -> 200M）
+  function formatCompactTokens(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return "0";
+    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(n % 1_000_000_000 === 0 ? 0 : 2)}B`;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 2)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1)}K`;
+    return String(Math.round(n));
+  }
+
+  // 格式化预估 API 费用（USD）
+  function formatCostUsd(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return null;
+    if (n === 0) return "~$0.00";
+    if (n < 0.01) return `~$${n.toFixed(4)}`;
+    return `~$${n.toFixed(2)}`;
+  }
+
+  function getUiLangIsZh() {
+    if (window.MazeBenchI18n && typeof window.MazeBenchI18n.getLanguage === "function") {
+      return window.MazeBenchI18n.getLanguage() === "zh";
+    }
+    if (window.i18n && typeof window.i18n.isZh === "function") {
+      return Boolean(window.i18n.isZh());
+    }
+    try {
+      const loc = localStorage.getItem("mazebench_locale") || localStorage.getItem("mazebench_lang");
+      if (loc) return loc === "zh";
+    } catch (_) {}
+    return true;
+  }
+
+  function translateText(key, zhFallback, enFallback) {
+    const zh = getUiLangIsZh();
+    const fallback = zh ? zhFallback : enFallback;
+    if (window.i18n && typeof window.i18n.t === "function") {
+      return window.i18n.t(key, fallback);
+    }
+    if (window.MazeBenchI18n && typeof window.MazeBenchI18n.t === "function") {
+      return window.MazeBenchI18n.t(key, fallback);
+    }
+    return fallback;
+  }
+
+  function formatPricingSourceLabel(source) {
+    const s = String(source || "").toLowerCase();
+    const map = {
+      provider: ["供应商实报", "Provider"],
+      override: ["自定义单价", "Override"],
+      catalog: ["内置目录估算", "Catalog"],
+      local_free: ["本地免费", "Local Free"],
+      unavailable: ["暂无定价", "Unavailable"]
+    };
+    const pair = map[s];
+    if (!pair) return s || "";
+    return translateText(`pricing_source_${s}`, pair[0], pair[1]);
+  }
+
+  function isActivePiRunnerStatus(status) {
+    return ["starting", "running", "stopping"].includes(String(status || "").toLowerCase());
+  }
+
+  // 停止托管的本机 Pi Runner（强制携带 JSON Content-Type 与空对象请求体）
+  async function stopManagedPiRunner(runnerId) {
+    const res = await fetch(`/api/external-play/pi/runners/${encodeURIComponent(runnerId)}/stop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || errData.message || `HTTP ${res.status}`);
+    }
+    return res.json().catch(() => ({ stopped: true, runner_id: runnerId }));
+  }
+
   // Simple in-browser SHA-256 for blob validation
   async function computeSha256Hex(text) {
     const encoder = new TextEncoder();
@@ -252,29 +330,36 @@
 
     const modeOptActions = document.getElementById("mode-opt-actions");
     const modeOptTime = document.getElementById("mode-opt-time");
+    const modeOptTokens = document.getElementById("mode-opt-tokens");
     const fieldMaxActions = document.getElementById("field-max-actions");
     const fieldTimeLimit = document.getElementById("field-time-limit");
+    const fieldTokenLimit = document.getElementById("field-token-limit");
     const maxActionsInput = document.getElementById("ext-max-actions");
     const timeLimitInput = document.getElementById("ext-time-limit");
-    const presetBtns = form.querySelectorAll(".preset-btn");
+    const tokenLimitInput = document.getElementById("ext-token-limit");
+    // 时间预设与 Token 预设严格按 data-seconds / data-tokens 隔离，互不清除激活样式
+    const timePresetBtns = [...form.querySelectorAll(".preset-btn[data-seconds]")];
+    const tokenPresetBtns = [...form.querySelectorAll(".preset-btn[data-tokens]")];
     const sessionTypeInputs = [...form.querySelectorAll('input[name="ext-session-type"]')];
     const groupCountField = document.getElementById("field-group-count");
     const groupCountInput = document.getElementById("ext-group-count");
+    const piEnableCheckbox = document.getElementById("ext-pi-enable");
+    const piPanel = document.getElementById("ext-pi-panel");
+    const piRefreshBtn = document.getElementById("ext-pi-refresh-btn");
+    const piStatusElem = document.getElementById("ext-pi-status");
+    const piSeatsContainer = document.getElementById("ext-pi-seats");
     const statusText = document.getElementById("create-ext-status");
     const submitBtn = document.getElementById("create-ext-run-btn");
 
     let currentMode = "actions";
     let currentSessionType = "single";
+    let piModelsState = null;
+    let piLoading = false;
+    let piSeatDrafts = [];
+    const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
     function isZh() {
-      if (window.MazeBenchI18n && typeof window.MazeBenchI18n.getLanguage === "function") {
-        return window.MazeBenchI18n.getLanguage() === "zh";
-      }
-      try {
-        return localStorage.getItem("mazebench_lang") === "zh";
-      } catch (_) {
-        return true;
-      }
+      return getUiLangIsZh();
     }
 
     function updateSessionTypeButtons(type) {
@@ -301,6 +386,199 @@
       }
     }
 
+    function getDesiredSeatCount() {
+      if (currentSessionType === "single") return 1;
+      const raw = parseInt(groupCountInput?.value, 10);
+      if (!Number.isFinite(raw)) return 2;
+      return Math.max(2, Math.min(8, raw));
+    }
+
+    function formatModelPricingHint(modelObj) {
+      if (!modelObj) return "";
+      if (modelObj.pricing_source === "local_free") {
+        return translateText("pi_pricing_local_free", "本地免费模型 ($0)", "Local free model ($0)");
+      }
+      if (modelObj.api_pricing) {
+        const p = modelObj.api_pricing;
+        const prefix = translateText("pi_pricing_ref", "参考 API 单价", "API Ref Price");
+        return `${prefix} (USD/1M): in $${p.input} · out $${p.output} · cacheR $${p.cache_read ?? 0} · cacheW $${p.cache_write ?? 0}`;
+      }
+      return translateText("pi_pricing_unavailable", "无内置单价（可自定义覆盖）", "No built-in pricing (override optional)");
+    }
+
+    function ensureSeatDraft(index, models) {
+      if (!piSeatDrafts[index]) {
+        const defaultModel = models[index % models.length] || models[0] || null;
+        piSeatDrafts[index] = {
+          model: defaultModel ? defaultModel.id : "",
+          thinking: defaultModel?.thinking ? "low" : "off",
+          model_name: "",
+          override_enabled: false,
+          price_input: "",
+          price_output: "",
+          price_cache_read: "",
+          price_cache_write: ""
+        };
+      } else if (models.length > 0 && !models.some((m) => m.id === piSeatDrafts[index].model)) {
+        piSeatDrafts[index].model = models[0].id;
+      }
+      return piSeatDrafts[index];
+    }
+
+    // 渲染本机 Pi 启动器的席位配置行（单模型 1 行，并发/竞技 2-8 行）
+    function renderPiSeats() {
+      if (!piSeatsContainer) return;
+      if (!piEnableCheckbox?.checked) return;
+
+      const models = Array.isArray(piModelsState?.models) ? piModelsState.models : [];
+      if (!piModelsState?.available || models.length === 0) {
+        piSeatsContainer.innerHTML = "";
+        return;
+      }
+
+      const seatCount = getDesiredSeatCount();
+      const seatLabelText = translateText("pi_seat_label", "席位", "Seat");
+      const modelLabelText = translateText("pi_model_label", "模型 (provider/model_id)", "Model (provider/model_id)");
+      const thinkingLabelText = translateText("pi_thinking_label", "思考等级", "Thinking");
+      const displayNameLabel = translateText("pi_display_name_label", "展示名称（可选）", "Display Name (optional)");
+      const displayNamePlaceholder = translateText("pi_display_name_placeholder", "留空默认使用模型 ID", "Leave empty to use model ID");
+      const overrideLabel = translateText("pi_price_override_toggle", "自定义单价 (USD / 1M tokens)", "Custom Pricing (USD / 1M tokens)");
+      const pInLabel = translateText("pi_price_input", "输入", "Input");
+      const pOutLabel = translateText("pi_price_output", "输出", "Output");
+      const pCrLabel = translateText("pi_price_cache_read", "缓存读", "Cache Read");
+      const pCwLabel = translateText("pi_price_cache_write", "缓存写", "Cache Write");
+
+      const cardsHtml = [];
+      for (let i = 0; i < seatCount; i += 1) {
+        const draft = ensureSeatDraft(i, models);
+        const selectedModelObj = models.find((m) => m.id === draft.model) || models[0];
+        const modelOptionsHtml = models.map((m) => {
+          const selected = m.id === draft.model ? " selected" : "";
+          return `<option value="${escapeHtml(m.id)}"${selected}>${escapeHtml(m.id)}</option>`;
+        }).join("");
+        const thinkingOptionsHtml = PI_THINKING_LEVELS.map((lvl) => {
+          const selected = lvl === draft.thinking ? " selected" : "";
+          return `<option value="${escapeHtml(lvl)}"${selected}>${escapeHtml(lvl)}</option>`;
+        }).join("");
+
+        cardsHtml.push(`
+          <div class="pi-seat-card" data-seat-index="${i}">
+            ${seatCount > 1 ? `<div class="pi-seat-card__title">${escapeHtml(seatLabelText)} #${i + 1}</div>` : ""}
+            <div class="pi-seat-grid">
+              <label class="pi-seat-field">
+                <span>${escapeHtml(modelLabelText)}</span>
+                <select data-pi-field="model" data-seat-index="${i}">${modelOptionsHtml}</select>
+              </label>
+              <label class="pi-seat-field">
+                <span>${escapeHtml(thinkingLabelText)}</span>
+                <select data-pi-field="thinking" data-seat-index="${i}">${thinkingOptionsHtml}</select>
+              </label>
+            </div>
+            <label class="pi-seat-field">
+              <span>${escapeHtml(displayNameLabel)}</span>
+              <input type="text" data-pi-field="model_name" data-seat-index="${i}" value="${escapeHtml(draft.model_name)}" placeholder="${escapeHtml(displayNamePlaceholder)}" maxlength="120">
+            </label>
+            <p class="pi-pricing-hint" data-pi-pricing-hint="${i}">${escapeHtml(formatModelPricingHint(selectedModelObj))}</p>
+            <label class="pi-price-override-toggle">
+              <input type="checkbox" data-pi-field="override_enabled" data-seat-index="${i}" ${draft.override_enabled ? "checked" : ""}>
+              <span>${escapeHtml(overrideLabel)}</span>
+            </label>
+            <div class="pi-price-override-grid" data-pi-override-grid="${i}" ${draft.override_enabled ? "" : "hidden"}>
+              <label class="pi-seat-field"><span>${escapeHtml(pInLabel)}</span><input type="number" min="0" step="0.0001" data-pi-field="price_input" data-seat-index="${i}" value="${escapeHtml(draft.price_input)}" placeholder="0.3"></label>
+              <label class="pi-seat-field"><span>${escapeHtml(pOutLabel)}</span><input type="number" min="0" step="0.0001" data-pi-field="price_output" data-seat-index="${i}" value="${escapeHtml(draft.price_output)}" placeholder="2.5"></label>
+              <label class="pi-seat-field"><span>${escapeHtml(pCrLabel)}</span><input type="number" min="0" step="0.0001" data-pi-field="price_cache_read" data-seat-index="${i}" value="${escapeHtml(draft.price_cache_read)}" placeholder="0"></label>
+              <label class="pi-seat-field"><span>${escapeHtml(pCwLabel)}</span><input type="number" min="0" step="0.0001" data-pi-field="price_cache_write" data-seat-index="${i}" value="${escapeHtml(draft.price_cache_write)}" placeholder="0"></label>
+            </div>
+          </div>
+        `);
+      }
+
+      piSeatsContainer.innerHTML = cardsHtml.join("");
+
+      piSeatsContainer.querySelectorAll("[data-pi-field]").forEach((ctrl) => {
+        const handler = () => {
+          const idx = parseInt(ctrl.getAttribute("data-seat-index"), 10);
+          const field = ctrl.getAttribute("data-pi-field");
+          if (!Number.isFinite(idx) || !piSeatDrafts[idx]) return;
+          if (field === "override_enabled") {
+            piSeatDrafts[idx].override_enabled = Boolean(ctrl.checked);
+            const grid = piSeatsContainer.querySelector(`[data-pi-override-grid="${idx}"]`);
+            if (grid) grid.hidden = !ctrl.checked;
+          } else {
+            piSeatDrafts[idx][field] = ctrl.value;
+            if (field === "model") {
+              const chosen = models.find((m) => m.id === ctrl.value) || null;
+              const hint = piSeatsContainer.querySelector(`[data-pi-pricing-hint="${idx}"]`);
+              if (hint) hint.textContent = formatModelPricingHint(chosen);
+            }
+          }
+        };
+        ctrl.addEventListener("change", handler);
+        if (ctrl.tagName === "INPUT" && ctrl.type !== "checkbox") {
+          ctrl.addEventListener("input", handler);
+        }
+      });
+    }
+
+    async function loadPiModels({ refresh = false } = {}) {
+      if (!piStatusElem || piLoading) return;
+      piLoading = true;
+      if (piRefreshBtn) piRefreshBtn.disabled = true;
+      piStatusElem.classList.remove("is-error");
+      piStatusElem.textContent = translateText("pi_loading_models", "正在加载本机 Pi 模型列表...", "Loading local Pi models...");
+
+      try {
+        const url = refresh ? "/api/external-play/pi/models?refresh=1" : "/api/external-play/pi/models";
+        const res = await fetch(url, { cache: "no-store" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || data.message || `HTTP ${res.status}`);
+        }
+        piModelsState = data;
+        const models = Array.isArray(data.models) ? data.models : [];
+        if (!data.available || models.length === 0) {
+          piStatusElem.classList.add("is-error");
+          piStatusElem.textContent = data.error
+            || translateText("pi_unavailable", "本机 Pi 不可用或未登录模型", "Local Pi is unavailable or has no logged-in models");
+          if (piSeatsContainer) piSeatsContainer.innerHTML = "";
+        } else {
+          const ver = data.pi_version ? `v${data.pi_version}` : "";
+          piStatusElem.textContent = isZh()
+            ? `已检测到本机 Pi ${ver}，可用模型 ${models.length} 个。`
+            : `Local Pi ${ver} ready (${models.length} models available).`;
+          renderPiSeats();
+        }
+      } catch (err) {
+        piModelsState = { available: false, error: err?.message || String(err), models: [] };
+        piStatusElem.classList.add("is-error");
+        piStatusElem.textContent = (isZh() ? "无法获取本机 Pi 模型: " : "Failed to load local Pi models: ") + (err?.message || String(err));
+        if (piSeatsContainer) piSeatsContainer.innerHTML = "";
+      } finally {
+        piLoading = false;
+        if (piRefreshBtn) piRefreshBtn.disabled = false;
+      }
+    }
+
+    if (piEnableCheckbox && piPanel) {
+      piEnableCheckbox.addEventListener("change", () => {
+        const enabled = Boolean(piEnableCheckbox.checked);
+        piPanel.hidden = !enabled;
+        if (enabled) {
+          if (!piModelsState) {
+            void loadPiModels({ refresh: false });
+          } else {
+            renderPiSeats();
+          }
+        }
+      });
+    }
+
+    if (piRefreshBtn) {
+      piRefreshBtn.addEventListener("click", () => {
+        void loadPiModels({ refresh: true });
+      });
+    }
+
     function setSessionType(type) {
       currentSessionType = type;
       updateSessionTypeButtons(type);
@@ -309,45 +587,48 @@
       if (submitBtn) {
         submitBtn.textContent = getSubmitButtonText(type);
       }
+      if (piEnableCheckbox?.checked) {
+        renderPiSeats();
+      }
     }
 
     sessionTypeInputs.forEach((input) => {
       input.addEventListener("change", () => setSessionType(input.value));
     });
 
+    if (groupCountInput) {
+      groupCountInput.addEventListener("input", () => {
+        if (piEnableCheckbox?.checked) renderPiSeats();
+      });
+      groupCountInput.addEventListener("change", () => {
+        if (piEnableCheckbox?.checked) renderPiSeats();
+      });
+    }
+
+    function applyLimitOptionStyle(optionElem, selected) {
+      if (!optionElem) return;
+      optionElem.classList.toggle("is-selected", selected);
+      optionElem.style.background = selected ? "rgba(124, 58, 237, 0.2)" : "rgba(30, 41, 59, 0.7)";
+      optionElem.style.borderColor = selected ? "#7c3aed" : "rgba(148, 163, 184, 0.2)";
+      const radio = optionElem.querySelector('input[type="radio"]');
+      if (radio) radio.checked = selected;
+    }
+
+    // 显式三态限制模式切换（actions / time / tokens）
     function setMode(mode) {
+      if (mode !== "actions" && mode !== "time" && mode !== "tokens") return;
       currentMode = mode;
-      if (mode === "actions") {
-        if (modeOptActions) {
-          modeOptActions.classList.add("is-selected");
-          modeOptActions.style.background = "rgba(124, 58, 237, 0.2)";
-          modeOptActions.style.borderColor = "#7c3aed";
-        }
-        if (modeOptTime) {
-          modeOptTime.classList.remove("is-selected");
-          modeOptTime.style.background = "rgba(30, 41, 59, 0.7)";
-          modeOptTime.style.borderColor = "rgba(148, 163, 184, 0.2)";
-        }
-        if (fieldMaxActions) fieldMaxActions.style.display = "";
-        if (fieldTimeLimit) fieldTimeLimit.style.display = "none";
-        if (maxActionsInput) maxActionsInput.required = true;
-        if (timeLimitInput) timeLimitInput.required = false;
-      } else {
-        if (modeOptTime) {
-          modeOptTime.classList.add("is-selected");
-          modeOptTime.style.background = "rgba(124, 58, 237, 0.2)";
-          modeOptTime.style.borderColor = "#7c3aed";
-        }
-        if (modeOptActions) {
-          modeOptActions.classList.remove("is-selected");
-          modeOptActions.style.background = "rgba(30, 41, 59, 0.7)";
-          modeOptActions.style.borderColor = "rgba(148, 163, 184, 0.2)";
-        }
-        if (fieldMaxActions) fieldMaxActions.style.display = "none";
-        if (fieldTimeLimit) fieldTimeLimit.style.display = "";
-        if (maxActionsInput) maxActionsInput.required = false;
-        if (timeLimitInput) timeLimitInput.required = true;
-      }
+      applyLimitOptionStyle(modeOptActions, mode === "actions");
+      applyLimitOptionStyle(modeOptTime, mode === "time");
+      applyLimitOptionStyle(modeOptTokens, mode === "tokens");
+
+      if (fieldMaxActions) fieldMaxActions.style.display = mode === "actions" ? "" : "none";
+      if (fieldTimeLimit) fieldTimeLimit.style.display = mode === "time" ? "" : "none";
+      if (fieldTokenLimit) fieldTokenLimit.style.display = mode === "tokens" ? "" : "none";
+
+      if (maxActionsInput) maxActionsInput.required = mode === "actions";
+      if (timeLimitInput) timeLimitInput.required = mode === "time";
+      if (tokenLimitInput) tokenLimitInput.required = mode === "tokens";
     }
 
     if (modeOptActions) {
@@ -356,23 +637,89 @@
     if (modeOptTime) {
       modeOptTime.addEventListener("click", () => setMode("time"));
     }
+    if (modeOptTokens) {
+      modeOptTokens.addEventListener("click", () => setMode("tokens"));
+    }
 
-    presetBtns.forEach((btn) => {
+    function updatePresetGroupActive(buttons, activeBtn) {
+      buttons.forEach((b) => {
+        const isActive = b === activeBtn;
+        b.classList.toggle("is-active", isActive);
+        b.style.background = isActive ? "rgba(124, 58, 237, 0.25)" : "rgba(30, 41, 59, 0.8)";
+        b.style.borderColor = isActive ? "#7c3aed" : "rgba(148, 163, 184, 0.3)";
+        b.style.color = isActive ? "#c4b5fd" : "#cbd5e1";
+      });
+    }
+
+    timePresetBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
         const sec = btn.getAttribute("data-seconds");
         if (timeLimitInput && sec) {
           timeLimitInput.value = sec;
-          presetBtns.forEach((b) => {
-            b.style.background = "rgba(30, 41, 59, 0.8)";
-            b.style.borderColor = "rgba(148, 163, 184, 0.3)";
-            b.style.color = "#cbd5e1";
-          });
-          btn.style.background = "rgba(124, 58, 237, 0.25)";
-          btn.style.borderColor = "#7c3aed";
-          btn.style.color = "#c4b5fd";
+          updatePresetGroupActive(timePresetBtns, btn);
         }
       });
     });
+
+    tokenPresetBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tokens = btn.getAttribute("data-tokens");
+        if (tokenLimitInput && tokens) {
+          tokenLimitInput.value = tokens;
+          updatePresetGroupActive(tokenPresetBtns, btn);
+        }
+      });
+    });
+
+    if (tokenLimitInput) {
+      tokenLimitInput.addEventListener("input", () => {
+        const matched = tokenPresetBtns.find((b) => b.getAttribute("data-tokens") === String(tokenLimitInput.value).trim()) || null;
+        updatePresetGroupActive(tokenPresetBtns, matched);
+      });
+    }
+
+    function buildPiSeatsPayload() {
+      const models = Array.isArray(piModelsState?.models) ? piModelsState.models : [];
+      if (!piModelsState?.available || models.length === 0) {
+        throw new Error(piModelsState?.error || translateText("pi_unavailable", "本机 Pi 不可用或未登录模型", "Local Pi is unavailable or has no logged-in models"));
+      }
+      const seatCount = getDesiredSeatCount();
+      const seats = [];
+      for (let i = 0; i < seatCount; i += 1) {
+        const draft = ensureSeatDraft(i, models);
+        if (!draft.model) {
+          throw new Error(isZh() ? `席位 #${i + 1} 尚未选择模型` : `Seat #${i + 1} is missing a model`);
+        }
+        const seat = {
+          model: draft.model,
+          thinking: draft.thinking || "off"
+        };
+        const trimmedName = String(draft.model_name || "").trim();
+        if (trimmedName) {
+          seat.model_name = trimmedName;
+        }
+        if (draft.override_enabled) {
+          const inputPrice = Number(draft.price_input);
+          const outputPrice = Number(draft.price_output);
+          const cacheRead = draft.price_cache_read === "" ? 0 : Number(draft.price_cache_read);
+          const cacheWrite = draft.price_cache_write === "" ? 0 : Number(draft.price_cache_write);
+          if (!Number.isFinite(inputPrice) || inputPrice < 0 || !Number.isFinite(outputPrice) || outputPrice < 0
+              || !Number.isFinite(cacheRead) || cacheRead < 0 || !Number.isFinite(cacheWrite) || cacheWrite < 0) {
+            throw new Error(isZh()
+              ? `席位 #${i + 1} 的自定义单价必须为非负数字`
+              : `Seat #${i + 1} custom pricing must be non-negative numbers`);
+          }
+          seat.pricing_override = {
+            input: inputPrice,
+            output: outputPrice,
+            cache_read: cacheRead,
+            cache_write: cacheWrite
+          };
+        }
+        seats.push(seat);
+      }
+      return seats;
+    }
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -380,17 +727,27 @@
       statusText.textContent = isZh() ? "正在创建会话并启动..." : "Creating armed session...";
 
       try {
+        const usePiLauncher = Boolean(piEnableCheckbox?.checked);
+        let piSeats = null;
+        if (usePiLauncher) {
+          piSeats = buildPiSeatsPayload();
+        }
+
         const payload = {};
         if (currentSessionType !== "single") {
           payload.mode = currentSessionType;
-          payload.count = parseInt(groupCountInput?.value, 10) || 2;
+          payload.count = getDesiredSeatCount();
         }
 
         if (currentMode === "actions") {
-          payload.max_actions = parseInt(maxActionsInput.value, 10) || 256;
-        } else {
+          payload.max_actions = parseInt(maxActionsInput?.value, 10) || 256;
+        } else if (currentMode === "time") {
           const seconds = parseInt(timeLimitInput?.value, 10) || 120;
           payload.duration_ms = Math.max(60000, seconds * 1000);
+        } else if (currentMode === "tokens") {
+          const tokens = parseInt(tokenLimitInput?.value, 10);
+          const resolvedTokens = Number.isFinite(tokens) ? tokens : 200000000;
+          payload.max_tokens = Math.max(1000, Math.min(10000000000, resolvedTokens));
         }
 
         const endpoint = currentSessionType === "single"
@@ -408,12 +765,33 @@
         }
 
         const data = await res.json();
+        const targetType = currentSessionType === "single" ? "run" : "group";
+        const targetId = targetType === "run" ? data.run_id : data.group_id;
+        const targetUrl = targetType === "run"
+          ? `/external-play/${encodeURIComponent(targetId)}`
+          : `/external-play/groups/${encodeURIComponent(targetId)}`;
+
+        if (usePiLauncher && piSeats) {
+          statusText.textContent = isZh() ? "会话已创建，正在拉起本机 Pi..." : "Session created. Launching local Pi...";
+          const launchRes = await fetch("/api/external-play/pi/launch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              target_type: targetType,
+              target_id: targetId,
+              seats: piSeats
+            })
+          });
+          if (!launchRes.ok) {
+            const launchErr = await launchRes.json().catch(() => ({}));
+            throw new Error((isZh() ? "Pi 启动失败: " : "Pi launch failed: ") + (launchErr.error || launchErr.message || `HTTP ${launchRes.status}`));
+          }
+        }
+
         statusText.textContent = isZh() ? "创建成功，正在跳转..." : "Created. Redirecting...";
-        window.location.assign(currentSessionType === "single"
-          ? `/external-play/${encodeURIComponent(data.run_id)}`
-          : `/external-play/groups/${encodeURIComponent(data.group_id)}`);
+        window.location.assign(targetUrl);
       } catch (err) {
-        statusText.textContent = (isZh() ? "创建失败: " : "Error: ") + err.message;
+        statusText.textContent = (isZh() ? "创建失败: " : "Error: ") + (err?.message || String(err));
         submitBtn.disabled = false;
       }
     });
@@ -497,7 +875,36 @@
     const rankingRoot = document.getElementById("external-group-ranking");
     const rankingSection = document.getElementById("external-group-ranking-section");
     const cancelButton = document.getElementById("cancel-external-group");
+    const piSection = document.getElementById("external-group-pi-section");
+    const piList = document.getElementById("external-group-pi-list");
     let pollTimer = null;
+    let piPollTimer = null;
+    let groupRunners = [];
+
+    function renderGroupPiRunners() {
+      if (!piSection || !piList) return;
+      if (!Array.isArray(groupRunners) || groupRunners.length === 0) {
+        piSection.hidden = true;
+        piList.innerHTML = "";
+        return;
+      }
+      piSection.hidden = false;
+      const stopLabel = translateText("pi_stop_runner", "停止 Pi", "Stop Pi");
+      piList.innerHTML = groupRunners.map((runner) => {
+        const active = isActivePiRunnerStatus(runner.status);
+        const label = runner.model_name || runner.model || runner.runner_id;
+        const errHtml = runner.error ? `<span style="color:#f87171;"> · ${escapeHtml(runner.error)}</span>` : "";
+        return `<div class="external-group-pi-item">
+          <div>
+            <strong>${escapeHtml(label)}</strong>
+            <span class="badge">${escapeHtml(runner.status || "unknown")}</span>
+            ${runner.run_id ? `<code style="margin-left:6px;">${escapeHtml(runner.run_id)}</code>` : ""}
+            ${errHtml}
+          </div>
+          ${active ? `<button type="button" class="button--danger button--xs btn-stop-pi-runner" data-runner-id="${escapeHtml(runner.runner_id)}">${escapeHtml(stopLabel)}</button>` : ""}
+        </div>`;
+      }).join("");
+    }
 
     function renderEntry(entry) {
       const model = entry.model_name || (isZh() ? "等待模型连接" : "Waiting for model");
@@ -506,10 +913,35 @@
         : `${entry.rooms_visited || 0} rooms · ${entry.gems_collected || 0} gems · ${entry.actions_total || 0} actions`;
       const harnessText = entry.harness || (isZh() ? "MCP 客户端未连接" : "MCP client not connected");
       const replayText = isZh() ? "观战 / 回放" : "Watch / replay";
+      const hasTokenInfo = entry.max_tokens != null || entry.tokens_used != null || entry.estimated_cost_usd != null;
+      let tokenLineHtml = "";
+      if (hasTokenInfo) {
+        const usedText = formatCompactTokens(entry.tokens_used || 0);
+        const maxText = entry.max_tokens != null ? ` / ${formatCompactTokens(entry.max_tokens)}` : "";
+        const costStr = formatCostUsd(entry.estimated_cost_usd);
+        const tokenParts = [`🪙 ${usedText}${maxText}`];
+        if (costStr) tokenParts.push(costStr);
+        tokenLineHtml = `<p class="external-group-entry__tokens">${escapeHtml(tokenParts.join(" · "))}</p>`;
+      }
+      const matchedRunner = entry.run_id
+        ? groupRunners.find((r) => r.run_id === entry.run_id)
+        : null;
+      let runnerHtml = "";
+      if (matchedRunner) {
+        const stopLabel = translateText("pi_stop_runner", "停止 Pi", "Stop Pi");
+        runnerHtml = `<div class="external-group-entry__pi">
+          <span>🤖 Pi: ${escapeHtml(matchedRunner.status || "running")}</span>
+          ${isActivePiRunnerStatus(matchedRunner.status)
+            ? `<button type="button" class="button--danger button--xs btn-stop-pi-runner" data-runner-id="${escapeHtml(matchedRunner.runner_id)}">${escapeHtml(stopLabel)}</button>`
+            : ""}
+        </div>`;
+      }
       return `<article class="external-group-entry">
         <div class="external-group-entry__head"><strong>${escapeHtml(model)}</strong><span class="status-pill status-pill--${escapeHtml(entry.status)}">${escapeHtml(entry.status)}</span></div>
         <p>${escapeHtml(harnessText)}</p>
         <p>${escapeHtml(stats)}</p>
+        ${tokenLineHtml}
+        ${runnerHtml}
         <a class="text-link" href="${escapeHtml(entry.replay_url)}">${escapeHtml(replayText)}</a>
       </article>`;
     }
@@ -523,14 +955,26 @@
         return;
       }
       rankingSection.hidden = false;
-      rankingRoot.innerHTML = `<div class="external-ranking-table">${ranking.map((entry) => `
+      const showTokensCol = ranking.some((entry) => entry.tokens_used != null || entry.estimated_cost_usd != null);
+      rankingRoot.innerHTML = `<div class="external-ranking-table${showTokensCol ? " has-tokens" : ""}">${ranking.map((entry) => {
+        let tokenColHtml = "";
+        if (showTokensCol) {
+          const parts = [];
+          if (entry.tokens_used != null) parts.push(`🪙 ${formatCompactTokens(entry.tokens_used)}`);
+          const costStr = formatCostUsd(entry.estimated_cost_usd);
+          if (costStr) parts.push(costStr);
+          tokenColHtml = `<span>${escapeHtml(parts.join(" · ") || "-")}</span>`;
+        }
+        return `
         <div class="external-ranking-row">
           <strong>#${entry.rank}</strong>
           <span>${escapeHtml(entry.model_name || entry.entry_id)}</span>
           <span>${entry.rooms_visited} ${isZh() ? "房间" : "rooms"}</span>
           <span>${entry.gems_collected} ${isZh() ? "宝石" : "gems"}</span>
           <span>${entry.actions_total} ${isZh() ? "步" : "actions"}</span>
-        </div>`).join("")}</div>`;
+          ${tokenColHtml}
+        </div>`;
+      }).join("")}</div>`;
     }
 
     function render() {
@@ -543,12 +987,55 @@
       }
       if (entriesRoot) entriesRoot.innerHTML = group.entries.map(renderEntry).join("");
       if (group.mode === "competition") renderRanking(group.result?.ranking || null);
+      renderGroupPiRunners();
       if (cancelButton) cancelButton.hidden = group.status === "completed" || group.status === "finalizing";
       if (group.status === "completed" && pollTimer) {
         clearInterval(pollTimer);
         pollTimer = null;
       }
     }
+
+    async function refreshGroupPiRunners() {
+      if (!piSection) return;
+      try {
+        const res = await fetch(`/api/external-play/pi/runners?group_id=${encodeURIComponent(group.group_id)}`, { cache: "no-store" });
+        if (res.status === 404 || res.status === 503) {
+          if (piPollTimer) {
+            clearInterval(piPollTimer);
+            piPollTimer = null;
+          }
+          return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        groupRunners = Array.isArray(data?.runners) ? data.runners : [];
+        render();
+        if (group.status === "completed" && !groupRunners.some((r) => isActivePiRunnerStatus(r.status))) {
+          if (piPollTimer) {
+            clearInterval(piPollTimer);
+            piPollTimer = null;
+          }
+        }
+      } catch (_err) {}
+    }
+
+    async function handleGroupStopPiClick(e) {
+      const btn = e.target?.closest?.(".btn-stop-pi-runner");
+      if (!btn) return;
+      const runnerId = btn.getAttribute("data-runner-id");
+      if (!runnerId) return;
+      btn.disabled = true;
+      try {
+        await stopManagedPiRunner(runnerId);
+        await refreshGroupPiRunners();
+      } catch (err) {
+        alert((isZh() ? "停止 Pi 失败: " : "Failed to stop Pi: ") + (err?.message || String(err)));
+        btn.disabled = false;
+      }
+    }
+
+    if (piList) piList.addEventListener("click", handleGroupStopPiClick);
+    if (entriesRoot) entriesRoot.addEventListener("click", handleGroupStopPiClick);
 
     async function refresh() {
       try {
@@ -620,6 +1107,10 @@
 
     render();
     if (group.status !== "completed") pollTimer = setInterval(refresh, 1000);
+    if (piSection) {
+      void refreshGroupPiRunners();
+      piPollTimer = setInterval(refreshGroupPiRunners, 3000);
+    }
   }
 
   // 3. Spectator Page Logic
@@ -633,6 +1124,11 @@
     const statusPill = document.getElementById("external-status-pill");
     const budgetElem = document.getElementById("spectator-budget");
     const budgetValElem = document.getElementById("spectator-budget-val");
+    const tokenHudElem = document.getElementById("spectator-token-hud");
+    const tokenValElem = document.getElementById("spectator-token-val");
+    const piRunnerElem = document.getElementById("spectator-pi-runner");
+    const piStatusTextElem = document.getElementById("spectator-pi-status-text");
+    const piStopBtn = document.getElementById("spectator-pi-stop-btn");
     const roomsElem = document.getElementById("spectator-rooms-stat");
     const roomsValElem = document.getElementById("spectator-rooms-val");
     const gemsElem = document.getElementById("spectator-gems");
@@ -657,6 +1153,12 @@
     const summaryGems = document.getElementById("summary-gems");
     const summaryRooms = document.getElementById("summary-rooms");
     const summaryCli = document.getElementById("summary-cli");
+    const summaryTokensStat = document.getElementById("summary-tokens-stat");
+    const summaryTokens = document.getElementById("summary-tokens");
+    const summaryTokensBreakdown = document.getElementById("summary-tokens-breakdown");
+    const summaryCostStat = document.getElementById("summary-cost-stat");
+    const summaryCost = document.getElementById("summary-cost");
+    const summaryCostSource = document.getElementById("summary-cost-source");
     const summaryReplayBtn = document.getElementById("summary-replay-btn");
 
     // Playback scrubber elements
@@ -757,7 +1259,7 @@
 
     function isTerminalStatus(status) {
       const s = String(status || "").toLowerCase();
-      return ["won", "action_limit", "timed_out", "stopped", "cancelled", "failed", "ended", "finished"].includes(s);
+      return ["won", "action_limit", "timed_out", "token_limit", "stopped", "cancelled", "failed", "ended", "finished"].includes(s);
     }
 
     let currentPlaybackStep = 0;
@@ -766,6 +1268,9 @@
     let isPaused = isEnded;
     let autoPlayInterval = null;
     let currentSummaryData = null;
+    let currentTokenUsage = runData.token_usage || null;
+    let activePiRunner = null;
+    let piRunnerPollTimer = null;
 
     let eventLog = [];
     let actionQueue = [];
@@ -1081,15 +1586,62 @@
       return `${s}s left`;
     }
 
-    // Action budget and controller liveness display.
+    // 更新实时 Token 与预估 API 费用 HUD（全部节点空值保护）
+    function updateTokenHud() {
+      const maxTokens = Number(runData.max_tokens) > 0 ? Number(runData.max_tokens) : null;
+      const usage = currentTokenUsage;
+      if (!maxTokens && !usage) {
+        if (tokenHudElem) tokenHudElem.hidden = true;
+        return;
+      }
+      const used = Number(usage?.total_tokens) || 0;
+      const remaining = maxTokens ? Math.max(0, maxTokens - used) : null;
+      const isLowBudget = Boolean(maxTokens && remaining / maxTokens <= 0.05);
+      const isZeroWarn = Boolean(usage?.zero_usage_warning);
+      const isWarn = isLowBudget || isZeroWarn;
+
+      const baseText = maxTokens
+        ? `${formatCompactTokens(used)} / ${formatCompactTokens(maxTokens)}`
+        : `${formatCompactTokens(used)} tok`;
+      const costStr = formatCostUsd(usage?.estimated_cost_usd);
+      const displayText = `${costStr ? `${baseText} · ${costStr}` : baseText}${isZeroWarn ? " ⚠" : ""}`;
+
+      if (tokenHudElem) {
+        tokenHudElem.hidden = false;
+        if (tokenHudElem.classList && typeof tokenHudElem.classList.toggle === "function") {
+          tokenHudElem.classList.toggle("is-warning", isWarn);
+        }
+        if (tokenHudElem.style) {
+          tokenHudElem.style.color = isWarn ? "#f87171" : "";
+        }
+        if (usage) {
+          const inTok = formatCompactTokens(usage.input_tokens || 0);
+          const cacheTok = formatCompactTokens((usage.cached_input_tokens || 0) + (usage.cache_write_tokens || 0));
+          const outTok = formatCompactTokens(usage.output_tokens || 0);
+          const reasonTok = formatCompactTokens(usage.reasoning_tokens || 0);
+          const srcLabel = usage.pricing_source ? ` · ${formatPricingSourceLabel(usage.pricing_source)}` : "";
+          const warnNote = isZeroWarn ? " · ⚠ consecutive 0-usage turns" : "";
+          tokenHudElem.title = `in ${inTok} · cache ${cacheTok} · out ${outTok} (reasoning ${reasonTok})${srcLabel}${warnNote}`;
+        }
+      }
+      if (tokenValElem) {
+        tokenValElem.textContent = displayText;
+      }
+    }
+
+    // 显式三态预算与控制器活性展示（tokens / time / actions）
     function updateRunStatus() {
+      updateTokenHud();
       if (isEnded) return;
 
-      const isTimeLimited = !runData.max_actions && (runData.duration_ms || runData.deadline_at);
+      const isTokenLimited = Number(runData.max_tokens) > 0;
+      const isTimeLimited = !isTokenLimited && !runData.max_actions && Boolean(runData.duration_ms || runData.deadline_at);
 
       if (!runData.started_at) {
         if (budgetValElem) {
-          if (isTimeLimited) {
+          if (isTokenLimited) {
+            budgetValElem.textContent = `Waiting for MCP (${formatCompactTokens(runData.max_tokens)} tokens)`;
+          } else if (isTimeLimited) {
             const sec = Math.round((Number(runData.duration_ms) || 120000) / 1000);
             budgetValElem.textContent = `Waiting for MCP (${sec}s limit)`;
           } else {
@@ -1101,7 +1653,17 @@
 
       const now = Date.now();
 
-      if (isTimeLimited) {
+      if (isTokenLimited) {
+        const maxTokens = Number(runData.max_tokens);
+        const used = Number(currentTokenUsage?.total_tokens) || 0;
+        const remaining = Math.max(0, maxTokens - used);
+        if (budgetValElem) {
+          budgetValElem.textContent = `${formatCompactTokens(remaining)} tokens left`;
+        }
+        if (budgetElem && budgetElem.style) {
+          budgetElem.style.color = (remaining / maxTokens <= 0.05) ? "#f87171" : "";
+        }
+      } else if (isTimeLimited) {
         const deadline = runData.deadline_at
           ? Date.parse(runData.deadline_at)
           : Date.parse(runData.started_at) + (Number(runData.duration_ms) || 120000);
@@ -1109,7 +1671,7 @@
         if (budgetValElem) {
           budgetValElem.textContent = formatTimeRemaining(remainingMs);
         }
-        if (budgetElem) {
+        if (budgetElem && budgetElem.style) {
           budgetElem.style.color = remainingMs <= 10000 ? "#f87171" : "";
         }
       } else {
@@ -1118,18 +1680,19 @@
         if (budgetValElem) {
           budgetValElem.textContent = `${remainingActions} actions left`;
         }
-        if (budgetElem) {
+        if (budgetElem && budgetElem.style) {
           budgetElem.style.color = remainingActions <= 0 ? "#f87171" : "";
         }
       }
 
       // Controller heartbeat check
-      if (now - lastEventTimestamp > 32000) {
+      if (now - lastEventTimestamp > 32000 && controllerStatusElem) {
         controllerStatusElem.textContent = "Controller: Inactive";
         controllerStatusElem.className = "spectator-badge controller-badge is-disconnected";
       }
     }
 
+    updateTokenHud();
     const statusInterval = setInterval(updateRunStatus, 1000);
 
     // Cancel Button
@@ -1333,12 +1896,14 @@
           baseViewerState = snapshot.base_viewer_state;
         }
 
-        // Sync lifecycle and action budget.
+        // Sync lifecycle and three-way budget.
         if (snapshot.started_at) runData.started_at = snapshot.started_at;
-        if (snapshot.max_actions) runData.max_actions = snapshot.max_actions;
-        if (snapshot.duration_ms) runData.duration_ms = snapshot.duration_ms;
-        if (snapshot.deadline_at) runData.deadline_at = snapshot.deadline_at;
-        if (snapshot.status === "active") {
+        if (snapshot.max_actions != null) runData.max_actions = snapshot.max_actions;
+        if (snapshot.duration_ms != null) runData.duration_ms = snapshot.duration_ms;
+        if (snapshot.deadline_at != null) runData.deadline_at = snapshot.deadline_at;
+        if (snapshot.max_tokens != null) runData.max_tokens = snapshot.max_tokens;
+        if (snapshot.token_usage) currentTokenUsage = snapshot.token_usage;
+        if (snapshot.status === "active" && statusPill) {
           statusPill.textContent = "ACTIVE";
           statusPill.className = "status-pill status-pill--running";
         }
@@ -1371,8 +1936,11 @@
           isLiveMode = false;
           isPaused = true;
           stopAutoPlay();
-          statusPill.textContent = snapshot.status.toUpperCase();
-          statusPill.className = "status-pill status-pill--ended";
+          if (statusPill) {
+            statusPill.textContent = snapshot.status.toUpperCase();
+            statusPill.className = "status-pill status-pill--ended";
+          }
+          updateTokenHud();
           updateScrubberUI();
 
           await showSummaryModal();
@@ -1482,11 +2050,24 @@
               } else if (line.startsWith("data:")) {
                 eventDataStr += line.slice(5).trim();
               } else if (line.startsWith("id:")) {
-                eventId = parseInt(line.slice(3).trim(), 10);
+                const parsedId = parseInt(line.slice(3).trim(), 10);
+                if (Number.isFinite(parsedId)) eventId = parsedId;
               }
             }
 
-            if (eventId !== null) {
+            let record = null;
+            if (eventDataStr) {
+              try {
+                record = JSON.parse(eventDataStr);
+              } catch (e) {
+                console.warn("Failed to parse SSE payload:", e);
+                continue;
+              }
+            }
+
+            // started 仅同步生命周期元信息，严禁抬高 lastEventId，避免丢弃首条 WAL 事件 (event_id: 1)
+            const isStartedEvent = eventType === "started" || record?.type === "started";
+            if (!isStartedEvent && eventId !== null) {
               if (eventId <= lastEventId) continue; // idempotent duplicate drop
               lastEventId = eventId;
             }
@@ -1497,15 +2078,10 @@
               controllerStatusElem.className = "spectator-badge controller-badge is-connected";
             }
 
-            if (eventDataStr) {
-              try {
-                const record = JSON.parse(eventDataStr);
-                eventLog.push(record);
-                if (eventLog.length > 200) eventLog.shift();
-                await handleSSEMessage(eventType, record, genId);
-              } catch (e) {
-                console.warn("Failed to parse SSE payload:", e);
-              }
+            if (record) {
+              eventLog.push(record);
+              if (eventLog.length > 200) eventLog.shift();
+              await handleSSEMessage(eventType, record, genId);
             }
           }
         }
@@ -1525,13 +2101,23 @@
     async function handleSSEMessage(type, record, genId) {
       if (type === "started" || record.type === "started") {
         if (record.started_at) runData.started_at = record.started_at;
-        if (record.max_actions) runData.max_actions = record.max_actions;
-        if (record.duration_ms) runData.duration_ms = record.duration_ms;
-        if (record.deadline_at) runData.deadline_at = record.deadline_at;
-        statusPill.textContent = "ACTIVE";
-        statusPill.className = "status-pill status-pill--running";
-        controllerStatusElem.textContent = "Live Stream Connected";
-        controllerStatusElem.className = "spectator-badge controller-badge is-connected";
+        if (record.max_actions != null) runData.max_actions = record.max_actions;
+        if (record.duration_ms != null) runData.duration_ms = record.duration_ms;
+        if (record.deadline_at != null) runData.deadline_at = record.deadline_at;
+        if (record.max_tokens != null) runData.max_tokens = record.max_tokens;
+        if (record.token_usage) currentTokenUsage = record.token_usage;
+        if (statusPill) {
+          statusPill.textContent = "ACTIVE";
+          statusPill.className = "status-pill status-pill--running";
+        }
+        if (controllerStatusElem) {
+          controllerStatusElem.textContent = "Live Stream Connected";
+          controllerStatusElem.className = "spectator-badge controller-badge is-connected";
+        }
+        updateRunStatus();
+      } else if (type === "token_usage" || record.type === "token_usage") {
+        if (record.max_tokens != null) runData.max_tokens = record.max_tokens;
+        if (record.token_usage) currentTokenUsage = record.token_usage;
         updateRunStatus();
       } else if (type === "action" || record.type === "action") {
         let transition = record.action_record?.viewer_transition || record.transition;
@@ -1566,8 +2152,17 @@
         processActionQueue(genId);
       } else if (type === "ended" || record.type === "ended") {
         isEnded = true;
-        statusPill.textContent = (record.outcome || "ENDED").toUpperCase();
-        statusPill.className = "status-pill status-pill--ended";
+        if (record.summary?.token_usage) {
+          currentTokenUsage = record.summary.token_usage;
+        }
+        if (record.summary?.max_tokens != null) {
+          runData.max_tokens = record.summary.max_tokens;
+        }
+        updateTokenHud();
+        if (statusPill) {
+          statusPill.textContent = (record.outcome || "ENDED").toUpperCase();
+          statusPill.className = "status-pill status-pill--ended";
+        }
 
         // Wait for Live FIFO animation queue to completely drain before showing summary
         while (actionQueue.length > 0 || isProcessingQueue) {
@@ -1613,6 +2208,51 @@
       summaryGems.textContent = summary.gems_collected ?? gemCount;
       summaryRooms.textContent = summary.rooms_visited ?? (summary.route ? summary.route.length : 1);
       summaryCli.textContent = summary.declared_cli || "browser-test-cli";
+
+      // 结算弹窗展示 Token 消耗明细与预估 API 费用（空值保护）
+      const summaryUsage = summary.token_usage || currentTokenUsage || null;
+      const summaryMaxTokens = summary.max_tokens ?? runData.max_tokens ?? null;
+      if (summaryUsage) {
+        currentTokenUsage = summaryUsage;
+        updateTokenHud();
+      }
+      const hasSummaryTokenData = Boolean(summaryUsage || summaryMaxTokens);
+      if (summaryTokensStat && summaryTokens) {
+        if (hasSummaryTokenData) {
+          summaryTokensStat.hidden = false;
+          const totalTok = Number(summaryUsage?.total_tokens) || 0;
+          summaryTokens.textContent = summaryMaxTokens
+            ? `${formatCompactTokens(totalTok)} / ${formatCompactTokens(summaryMaxTokens)}`
+            : formatCompactTokens(totalTok);
+          if (summaryUsage) {
+            const inTok = formatCompactTokens(summaryUsage.input_tokens || 0);
+            const cacheTok = formatCompactTokens((summaryUsage.cached_input_tokens || 0) + (summaryUsage.cache_write_tokens || 0));
+            const outTok = formatCompactTokens(summaryUsage.output_tokens || 0);
+            const reasonPart = summaryUsage.reasoning_tokens ? ` · reason ${formatCompactTokens(summaryUsage.reasoning_tokens)}` : "";
+            const breakdownText = `in ${inTok} · cache ${cacheTok} · out ${outTok}${reasonPart}`;
+            summaryTokens.title = breakdownText;
+            if (summaryTokensBreakdown) summaryTokensBreakdown.textContent = breakdownText;
+          } else if (summaryTokensBreakdown) {
+            summaryTokensBreakdown.textContent = "";
+          }
+        } else {
+          summaryTokensStat.hidden = true;
+        }
+      }
+      if (summaryCostStat && summaryCost) {
+        if (hasSummaryTokenData) {
+          summaryCostStat.hidden = false;
+          const costStr = formatCostUsd(summaryUsage?.estimated_cost_usd);
+          summaryCost.textContent = costStr || translateText("pricing_source_unavailable", "暂无定价", "Unavailable");
+          if (summaryCostSource) {
+            summaryCostSource.textContent = summaryUsage?.pricing_source
+              ? formatPricingSourceLabel(summaryUsage.pricing_source)
+              : "";
+          }
+        } else {
+          summaryCostStat.hidden = true;
+        }
+      }
 
       console.log("[Spectator] Showing summary modal with outcome:", outcomeKey, translatedOutcome);
       summaryOverlay.removeAttribute("hidden");
@@ -1663,12 +2303,17 @@
 
     document.addEventListener("languagechange", () => {
       updateScrubberUI();
+      updateTokenHud();
       if (currentSummaryData) {
         const rawOutcome = (currentSummaryData.outcome || currentSummaryData.status || "ENDED").toLowerCase();
         const outcomeKey = `outcome_${rawOutcome}`;
         const translatedOutcome = window.i18n?.t ? window.i18n.t(outcomeKey, rawOutcome.toUpperCase()) : (window.MazeBenchI18n?.t ? window.MazeBenchI18n.t(outcomeKey, rawOutcome.toUpperCase()) : rawOutcome.toUpperCase());
         summaryOutcomeBadge.textContent = translatedOutcome;
         summaryOutcome.textContent = translatedOutcome;
+        const summaryUsage = currentSummaryData.token_usage || currentTokenUsage || null;
+        if (summaryCostSource && summaryUsage?.pricing_source) {
+          summaryCostSource.textContent = formatPricingSourceLabel(summaryUsage.pricing_source);
+        }
       }
     });
     if (summaryOverlay) {
@@ -1772,6 +2417,67 @@
         resumeOverlay.hidden = false;
         resumeOverlay.style.display = "flex";
       }
+    }
+
+    // 本机托管 Pi Runner 状态轮询与停机控制（仅当页面存在对应节点时激活，兼容最小 DOM VM 测试）
+    async function refreshSpectatorPiRunner() {
+      if (!piRunnerElem) return;
+      try {
+        const res = await fetch(`/api/external-play/pi/runners?run_id=${encodeURIComponent(runId)}`, { cache: "no-store" });
+        if (res.status === 404 || res.status === 503) {
+          if (piRunnerPollTimer) {
+            clearInterval(piRunnerPollTimer);
+            piRunnerPollTimer = null;
+          }
+          return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        const runners = Array.isArray(data?.runners) ? data.runners : [];
+        const runner = runners.find((r) => isActivePiRunnerStatus(r.status)) || runners[0] || null;
+        activePiRunner = runner;
+        if (!runner) {
+          piRunnerElem.hidden = true;
+          if (piStopBtn) piStopBtn.hidden = true;
+          return;
+        }
+        piRunnerElem.hidden = false;
+        if (piStatusTextElem) {
+          piStatusTextElem.textContent = `🤖 Pi: ${runner.status || "unknown"}`;
+        }
+        piRunnerElem.title = [runner.model, runner.thinking ? `thinking=${runner.thinking}` : "", runner.error || ""]
+          .filter(Boolean)
+          .join(" · ");
+        if (piStopBtn) {
+          piStopBtn.hidden = !isActivePiRunnerStatus(runner.status);
+        }
+        if (isEnded && !isActivePiRunnerStatus(runner.status) && piRunnerPollTimer) {
+          clearInterval(piRunnerPollTimer);
+          piRunnerPollTimer = null;
+        }
+      } catch (_err) {}
+    }
+
+    if (piStopBtn) {
+      piStopBtn.addEventListener("click", async () => {
+        if (!activePiRunner?.runner_id) return;
+        piStopBtn.disabled = true;
+        try {
+          await stopManagedPiRunner(activePiRunner.runner_id);
+          await refreshSpectatorPiRunner();
+        } catch (err) {
+          const msg = (getUiLangIsZh() ? "停止 Pi 失败: " : "Failed to stop Pi: ") + (err?.message || String(err));
+          if (typeof alert === "function") alert(msg);
+          else console.warn(msg);
+        } finally {
+          piStopBtn.disabled = false;
+        }
+      });
+    }
+
+    if (piRunnerElem) {
+      void refreshSpectatorPiRunner();
+      piRunnerPollTimer = setInterval(refreshSpectatorPiRunner, 3000);
     }
 
     // Kickoff initial catch-up and SSE connection
