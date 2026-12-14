@@ -1,7 +1,11 @@
 import json
 import os
+import signal
+import socket
+import subprocess
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase, mock
 
 import mazebench_cli
@@ -256,3 +260,240 @@ class CliCommandTests(TestCase):
 
         _, kwargs = mock_popen.call_args
         self.assertEqual(kwargs["env"]["PORT"], "3001")
+
+    def test_run_stop_windows_timeout_does_not_require_sigkill(self):
+        root = Path("/maze")
+        fake_signal = SimpleNamespace(SIGTERM=signal.SIGTERM)
+        with (
+            mock.patch.object(mazebench_cli.os, "name", "nt"),
+            mock.patch.object(mazebench_cli, "signal", fake_signal),
+            mock.patch.object(
+                mazebench_cli,
+                "_read_state",
+                return_value={"pid": 4321, "url": "http://127.0.0.1:3000"},
+            ),
+            mock.patch.object(mazebench_cli, "_pid_alive", return_value=True),
+            mock.patch.object(mazebench_cli.time, "sleep"),
+            mock.patch.object(mazebench_cli.os, "kill") as mock_kill,
+            mock.patch.object(mazebench_cli, "_clear_state") as mock_clear,
+        ):
+            result = mazebench_cli.run_stop(root, {})
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            mock_kill.call_args_list,
+            [
+                mock.call(4321, signal.SIGTERM),
+                mock.call(4321, signal.SIGTERM),
+            ],
+        )
+        mock_clear.assert_called_once_with()
+
+    def test_run_stop_posix_timeout_uses_sigkill(self):
+        root = Path("/maze")
+        fake_signal = SimpleNamespace(SIGTERM=15, SIGKILL=9)
+        with (
+            mock.patch.object(mazebench_cli.os, "name", "posix"),
+            mock.patch.object(mazebench_cli, "signal", fake_signal),
+            mock.patch.object(
+                mazebench_cli,
+                "_read_state",
+                return_value={"pid": 4321, "url": "http://127.0.0.1:3000"},
+            ),
+            mock.patch.object(mazebench_cli, "_pid_alive", return_value=True),
+            mock.patch.object(mazebench_cli.time, "sleep"),
+            mock.patch.object(mazebench_cli.os, "kill") as mock_kill,
+            mock.patch.object(mazebench_cli, "_clear_state") as mock_clear,
+        ):
+            result = mazebench_cli.run_stop(root, {})
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            mock_kill.call_args_list,
+            [
+                mock.call(4321, 15),
+                mock.call(4321, 9),
+            ],
+        )
+        mock_clear.assert_called_once_with()
+
+    def test_port_is_free_windows_uses_exclusive_addr_use(self):
+        fake_sock = mock.MagicMock()
+        fake_sock.__enter__.return_value = fake_sock
+        with (
+            mock.patch.object(mazebench_cli.os, "name", "nt"),
+            mock.patch.object(
+                mazebench_cli.socket, "SO_EXCLUSIVEADDRUSE", 999, create=True
+            ),
+            mock.patch.object(
+                mazebench_cli.socket, "socket", return_value=fake_sock
+            ),
+        ):
+            self.assertTrue(mazebench_cli._port_is_free("127.0.0.1", 3000))
+
+        fake_sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, 999, 1)
+        fake_sock.bind.assert_called_once_with(("127.0.0.1", 3000))
+
+    def test_port_is_free_posix_uses_reuseaddr(self):
+        fake_sock = mock.MagicMock()
+        fake_sock.__enter__.return_value = fake_sock
+        with (
+            mock.patch.object(mazebench_cli.os, "name", "posix"),
+            mock.patch.object(
+                mazebench_cli.socket, "socket", return_value=fake_sock
+            ),
+        ):
+            self.assertTrue(mazebench_cli._port_is_free("127.0.0.1", 3000))
+
+        fake_sock.setsockopt.assert_called_once_with(
+            socket.SOL_SOCKET, socket.SO_REUSEADDR, 1
+        )
+        fake_sock.bind.assert_called_once_with(("127.0.0.1", 3000))
+
+    def test_run_launch_bg_windows_sets_creationflags(self):
+        mock_proc = mock.MagicMock()
+        mock_proc.pid = 5555
+        expected_flags = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        ) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+
+        with mock.patch.object(mazebench_cli.os, "name", "nt"):
+            self.assertEqual(
+                mazebench_cli._background_popen_kwargs(),
+                {"creationflags": expected_flags},
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            with (
+                mock.patch.object(mazebench_cli, "_is_windows", return_value=True),
+                mock.patch.object(mazebench_cli, "_mazebench_home", return_value=home),
+                mock.patch.object(mazebench_cli, "_read_state", return_value=None),
+                mock.patch.object(mazebench_cli, "_find_free_port", return_value=3001),
+                mock.patch.object(
+                    mazebench_cli,
+                    "_wait_for_state",
+                    return_value={"url": "http://127.0.0.1:3001", "pid": 5555},
+                ),
+                mock.patch.object(mazebench_cli, "_require"),
+                mock.patch.object(mazebench_cli, "_node_bin", return_value="node"),
+                mock.patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
+            ):
+                result = mazebench_cli.run_launch(
+                    Path("/maze"), ["bg"], {"port": "3000", "open": "false"}, []
+                )
+
+        self.assertEqual(result, 0)
+        _, kwargs = mock_popen.call_args
+        self.assertNotIn("start_new_session", kwargs)
+        self.assertEqual(kwargs["creationflags"], expected_flags)
+
+    def test_run_launch_bg_posix_sets_start_new_session(self):
+        mock_proc = mock.MagicMock()
+        mock_proc.pid = 5555
+
+        with mock.patch.object(mazebench_cli.os, "name", "posix"):
+            self.assertEqual(
+                mazebench_cli._background_popen_kwargs(),
+                {"start_new_session": True},
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            with (
+                mock.patch.object(mazebench_cli, "_is_windows", return_value=False),
+                mock.patch.object(mazebench_cli, "_mazebench_home", return_value=home),
+                mock.patch.object(mazebench_cli, "_read_state", return_value=None),
+                mock.patch.object(mazebench_cli, "_find_free_port", return_value=3001),
+                mock.patch.object(
+                    mazebench_cli,
+                    "_wait_for_state",
+                    return_value={"url": "http://127.0.0.1:3001", "pid": 5555},
+                ),
+                mock.patch.object(mazebench_cli, "_require"),
+                mock.patch.object(mazebench_cli, "_node_bin", return_value="node"),
+                mock.patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
+            ):
+                result = mazebench_cli.run_launch(
+                    Path("/maze"), ["bg"], {"port": "3000", "open": "false"}, []
+                )
+
+        self.assertEqual(result, 0)
+        _, kwargs = mock_popen.call_args
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertNotIn("creationflags", kwargs)
+
+    def test_run_launch_passes_valid_max_actions_and_legacy_env(self):
+        mock_proc = mock.MagicMock()
+        mock_proc.pid = 5555
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            with (
+                mock.patch.object(mazebench_cli, "resolve_root", return_value=Path("/maze")),
+                mock.patch.object(mazebench_cli, "_mazebench_home", return_value=home),
+                mock.patch.object(mazebench_cli, "_read_state", return_value=None),
+                mock.patch.object(mazebench_cli, "_find_free_port", return_value=3001),
+                mock.patch.object(
+                    mazebench_cli,
+                    "_wait_for_state",
+                    return_value={"url": "http://127.0.0.1:3001", "pid": 5555},
+                ),
+                mock.patch.object(mazebench_cli, "_require"),
+                mock.patch.object(mazebench_cli, "_node_bin", return_value="node"),
+                mock.patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
+            ):
+                result = mazebench_cli.main(
+                    [
+                        "launch",
+                        "bg",
+                        "max-actions=500",
+                        "duration=60000",
+                        "win-threshold=12",
+                        "open=false",
+                    ]
+                )
+                self.assertEqual(result, 0)
+                _, kwargs = mock_popen.call_args
+                self.assertEqual(kwargs["env"]["MAZEBENCH_MAX_ACTIONS"], "500")
+                self.assertEqual(kwargs["env"]["MAZEBENCH_DURATION_MS"], "60000")
+                self.assertEqual(kwargs["env"]["MAZEBENCH_WIN_THRESHOLD"], "12")
+
+                for boundary in ("1", "100000"):
+                    res = mazebench_cli.run_launch(
+                        Path("/maze"),
+                        ["bg"],
+                        {"max_actions": boundary, "open": "false"},
+                        [],
+                    )
+                    self.assertEqual(res, 0)
+                    _, b_kwargs = mock_popen.call_args
+                    self.assertEqual(b_kwargs["env"]["MAZEBENCH_MAX_ACTIONS"], boundary)
+
+    def test_run_launch_rejects_invalid_max_actions(self):
+        invalid_values = ("abc", "0", "-5", "100001", "", "12.5")
+        for bad in invalid_values:
+            with self.subTest(max_actions=bad):
+                with (
+                    mock.patch("subprocess.Popen") as mock_popen,
+                    self.assertRaisesRegex(mazebench_cli.CliError, "max_actions"),
+                ):
+                    mazebench_cli.run_launch(
+                        Path("/maze"), ["bg"], {"max_actions": bad, "open": "false"}, []
+                    )
+                mock_popen.assert_not_called()
+
+        with (
+            mock.patch.object(mazebench_cli, "resolve_root", return_value=Path("/maze")),
+            mock.patch("subprocess.Popen") as mock_popen,
+        ):
+            self.assertEqual(
+                mazebench_cli.main(["launch", "max-actions=abc", "open=false"]), 1
+            )
+            self.assertEqual(
+                mazebench_cli.main(["launch", "max_actions=0", "open=false"]), 1
+            )
+            self.assertEqual(
+                mazebench_cli.main(["launch", "max_actions=100001", "open=false"]), 1
+            )
+            mock_popen.assert_not_called()

@@ -372,9 +372,19 @@ def _bind_host(host: str) -> str:
     return "" if host in ("0.0.0.0", "::", "*") else host
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _port_is_free(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if _is_windows():
+            # Windows 下 SO_REUSEADDR 会允许绑定已被监听的端口，改用 SO_EXCLUSIVEADDRUSE 避免误判。
+            exclusive_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive_opt is not None:
+                sock.setsockopt(socket.SOL_SOCKET, exclusive_opt, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((_bind_host(host), port))
             return True
@@ -429,10 +439,70 @@ def _is_on(value: str) -> bool:
     return value.strip().lower() in ("1", "true", "on", "yes", "bg")
 
 
+MAX_ACTIONS_MIN = 1
+MAX_ACTIONS_MAX = 100000
+
+
+def _parse_max_actions(value: object) -> int:
+    """校验并解析 max_actions，限定为 1..100000 的正整数。"""
+    if isinstance(value, bool):
+        raise CliError(
+            f"max_actions must be an integer between {MAX_ACTIONS_MIN} and {MAX_ACTIONS_MAX}"
+        )
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text or not text.isascii() or not text.isdigit():
+            raise CliError(
+                f"max_actions must be an integer between {MAX_ACTIONS_MIN} and {MAX_ACTIONS_MAX}"
+            )
+        parsed = int(text)
+    else:
+        raise CliError(
+            f"max_actions must be an integer between {MAX_ACTIONS_MIN} and {MAX_ACTIONS_MAX}"
+        )
+    if parsed < MAX_ACTIONS_MIN or parsed > MAX_ACTIONS_MAX:
+        raise CliError(
+            f"max_actions must be an integer between {MAX_ACTIONS_MIN} and {MAX_ACTIONS_MAX}"
+        )
+    return parsed
+
+
+def _background_popen_kwargs() -> dict[str, object]:
+    """返回后台进程的跨平台分离启动参数。"""
+    if _is_windows():
+        creationflags = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        ) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        return {"creationflags": creationflags}
+    return {"start_new_session": True}
+
+
+def _force_kill_pid(pid: int) -> None:
+    """超时强杀进程；Windows 无 SIGKILL，回退使用 SIGTERM（底层调用 TerminateProcess）。"""
+    sig = (
+        signal.SIGTERM
+        if _is_windows()
+        else getattr(signal, "SIGKILL", signal.SIGTERM)
+    )
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
 def run_launch(
     root: Path, words: list[str], pairs: dict[str, str], flags: list[str]
 ) -> int:
     """Serve the website (Play / Build / Agent modes) from `root`."""
+    raw_max_actions = (
+        pairs["max_actions"] if "max_actions" in pairs else pairs.get("max-actions")
+    )
+    max_actions = (
+        _parse_max_actions(raw_max_actions) if raw_max_actions is not None else None
+    )
+
     _require(_node_bin(), "Install Node.js (the site and maze engine run on Node).")
 
     open_browser = pairs.get("open", "true").lower() not in ("off", "false", "0", "no")
@@ -476,6 +546,8 @@ def run_launch(
         env["MAZEBENCH_DURATION_MS"] = str(duration)
     if win_threshold:
         env["MAZEBENCH_WIN_THRESHOLD"] = str(win_threshold)
+    if max_actions is not None:
+        env["MAZEBENCH_MAX_ACTIONS"] = str(max_actions)
     display_host = "localhost" if host in ("0.0.0.0", "::") else host
     url = f"http://{display_host}:{port}"
     cmd = [_node_bin(), str(root / "server.js"), *flags]
@@ -489,7 +561,7 @@ def run_launch(
                 env=env,
                 stdout=log,
                 stderr=log,
-                start_new_session=True,
+                **_background_popen_kwargs(),
             )
         state = _wait_for_state(proc.pid)
         if state is None:
@@ -555,10 +627,7 @@ def run_stop(root: Path, pairs: dict[str, str]) -> int:
             break
         time.sleep(0.1)
     else:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+        _force_kill_pid(pid)
 
     _clear_state()
     print(f"mazebench: stopped the site at {url} (pid {pid}).", file=sys.stderr)
