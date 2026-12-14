@@ -1877,6 +1877,15 @@ async function runTests() {
             await new Promise((r) => setTimeout(r, 50));
           }
           assert.equal(runAObj.status, "action_limit");
+          assert.equal(runAObj.disposed, true, "正常终态结算后应已调用 cleanup() 置 disposed");
+          // 验证正常终态 run（disposed=true 但未删除）保持原状态文案与 cancelRun() 幂等性
+          await assert.rejects(
+            runAObj.executeAction(cA, claimA.lease_id, claimA.lease_epoch, "rotate_camera_left", {}, "op-del-a-after-term"),
+            (err) => err?.status === 409 && String(err?.message || "").includes("action_limit"),
+            "正常终态 executeAction 必须返回含终态名的 409 而非 disposed"
+          );
+          const idempotentCancel = await runAObj.cancelRun();
+          assert.equal(idempotentCancel.ended, true, "正常终态 cancelRun() 必须保持幂等返回终态响应");
 
           // 给 runB 挂载模拟 SSE 订阅者、待审批 resume 请求与 noveltyCache
           const runBObj = delSvc.getRun(claimB.run_id);

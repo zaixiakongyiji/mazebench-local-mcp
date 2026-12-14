@@ -2241,7 +2241,8 @@ class RunInstance {
     if (this._deleted) {
       throw { status: 404, code: "NOT_FOUND", message: `Run ${this.runId} has been deleted` };
     }
-    if (this.disposed) {
+    // 正常终态结算后 cleanup() 会置 disposed = true，此时保留原状态机错误文案与 cancelRun() 幂等语义
+    if (this.disposed && !TERMINAL_STATUSES.has(this.status)) {
       throw { status: 409, code: "CONFLICT", message: `Run ${this.runId} is disposed, cannot ${actionName}` };
     }
   }
