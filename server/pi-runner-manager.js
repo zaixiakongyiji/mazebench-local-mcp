@@ -285,7 +285,7 @@ class PiRunnerManager {
       handle.promise.then(
         (result) => {
           if (result?.run_id) record.run_id = result.run_id;
-          if (record.status === "stopping") {
+          if (record.status === "stopping" || record.status === "stopped") {
             record.status = "stopped";
           } else if (result?.status === "stopped") {
             record.status = "stopped";
@@ -296,7 +296,7 @@ class PiRunnerManager {
           record.ended_at = record.ended_at || new Date().toISOString();
         },
         (err) => {
-          if (record.status === "stopping") {
+          if (record.status === "stopping" || record.status === "stopped") {
             record.status = "stopped";
           } else {
             record.status = "failed";

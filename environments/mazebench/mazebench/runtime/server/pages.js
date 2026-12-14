@@ -1719,7 +1719,9 @@ args = ["mcp"]</code></pre>
     const maxTokens = run.maxTokens ?? run.max_tokens ?? null;
     const maxActions = run.maxActions ?? run.max_actions ?? null;
     const durationMs = run.durationMs ?? run.duration_ms ?? null;
-    const tokenUsage = run.tokenUsage ?? run.token_usage ?? null;
+    const tokenUsage = typeof run.getTokenUsageSummary === "function"
+      ? run.getTokenUsageSummary()
+      : (run.token_usage ?? (run.hasTokenUsage ? run.tokenUsage : null));
 
     const clientRunData = {
       run_id: run.runId,

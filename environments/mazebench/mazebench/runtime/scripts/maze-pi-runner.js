@@ -865,12 +865,21 @@ function startPiSession(options = {}) {
       return await authedRequest("POST", `/api/external-play/runs/${encodeURIComponent(targetRunId)}/token-usage`, payload);
     };
 
-    const listResumeRequests = async () => {
-      if (useInProcessApi && typeof externalPlay.getResumeRequests === "function") {
-        return externalPlay.getResumeRequests();
+    const getResumeRequestStatus = async (requestId) => {
+      if (useInProcessApi && typeof externalPlay.getResumeRequestStatusForRunner === "function") {
+        try {
+          return externalPlay.getResumeRequestStatusForRunner(requestId);
+        } catch (err) {
+          if (err?.status === 404) return null;
+          throw err;
+        }
       }
-      const res = await httpJsonRequest(serverUrl, "GET", "/api/external-play/resume-requests");
-      return Array.isArray(res?.requests) ? res.requests : [];
+      try {
+        return await authedRequest("GET", `/api/external-play/runner/resume-requests/${encodeURIComponent(requestId)}`);
+      } catch (err) {
+        if (err?.statusCode === 404) return null;
+        throw err;
+      }
     };
 
     // 确定初始 max_tokens / initialTokensUsed 与建局或校验已有 armed 局
@@ -1071,8 +1080,7 @@ function startPiSession(options = {}) {
           return;
         }
         try {
-          const requests = await listResumeRequests();
-          const match = requests.find((r) => r.request_id === approvalInfo.requestId);
+          const match = await getResumeRequestStatus(approvalInfo.requestId);
           if (!match) {
             log(`Resume request ${approvalInfo.requestId} no longer exists; stopping.`);
             pendingResumeApproval = null;
@@ -1082,6 +1090,16 @@ function startPiSession(options = {}) {
           if (match.status === "approved") {
             log(`Resume request ${approvalInfo.requestId} approved! Syncing budget and continuing.`);
             pendingResumeApproval = null;
+            // 审批通过后即绑定 run_id 并立即补报暂存的 token 账本（防止模型直接调用 observe/动作而非二次 resume 时漏报）
+            if (!boundRunId) {
+              boundRunId = approvalInfo.runId;
+              options.onRunBound?.(boundRunId);
+            }
+            flushPendingReports(boundRunId);
+            await reportQueue.catch(() => {});
+            if (stopped || runEnded) {
+              return;
+            }
             try {
               const latestBudget = await fetchTokenBudget(approvalInfo.runId);
               if (latestBudget?.ended) {
@@ -1101,7 +1119,7 @@ function startPiSession(options = {}) {
             });
             return;
           }
-          if (match.status === "rejected" || match.status === "expired") {
+          if (match.status === "rejected" || match.status === "expired" || match.status === "superseded") {
             log(`Resume request ${approvalInfo.requestId} ${match.status}; stopping.`);
             pendingResumeApproval = null;
             initiateOrderlyClose(`resume_${match.status}`);
@@ -1335,9 +1353,10 @@ function startPiSession(options = {}) {
       message: buildInitialPrompt({ modelName, resumeRunId })
     });
 
+    // 监听 close 而非 exit，确保 stdout/stderr 尾帧完全排空并入队 reportQueue 后再清理目录
     const exitInfo = await new Promise((resolve, reject) => {
       child.once("error", (err) => reject(err));
-      child.once("exit", (code, signal) => resolve({ code, signal }));
+      child.once("close", (code, signal) => resolve({ code, signal }));
     });
 
     // 处理 stdout 尾行

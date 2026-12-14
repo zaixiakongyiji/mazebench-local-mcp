@@ -1661,6 +1661,20 @@ class ExternalPlayService {
     return result;
   }
 
+  // 供受信任 Runner 只读轮询恢复审批结果：严禁暴露租约凭据（lease_id/lease_epoch）或观察内容
+  getResumeRequestStatusForRunner(requestId) {
+    this._cleanExpiredResumeRequests();
+    const req = this.resumeRequests.get(requestId);
+    if (!req) {
+      throw { status: 404, code: "NOT_FOUND", message: `Resume request not found: ${requestId}` };
+    }
+    return {
+      request_id: req.id,
+      run_id: req.runId,
+      status: req.status
+    };
+  }
+
   async getResumeRequestStatus(controllerInfo, requestId) {
     this._cleanExpiredResumeRequests();
     const req = this.resumeRequests.get(requestId);

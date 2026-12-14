@@ -221,6 +221,28 @@ function createRequestRouter({
         return;
       }
 
+      // 3.1 Runner 只读查询恢复申请状态（严禁返回租约凭据或观察，仅用于 runner 审批等待）
+      if (segments.length === 5 && segments[2] === "runner" && segments[3] === "resume-requests") {
+        if (request.method !== "GET") {
+          response.writeHead(405, { Allow: "GET" });
+          response.end();
+          return;
+        }
+        const runnerInfo = externalPlay.validateRunnerToken(request.headers.authorization);
+        if (!runnerInfo) {
+          sendJson(response, 401, { error: "Unauthorized runner token", code: "UNAUTHORIZED" });
+          return;
+        }
+        externalPlay.renewRunnerToken(runnerInfo);
+        try {
+          const statusRes = externalPlay.getResumeRequestStatusForRunner(decodeURIComponent(segments[4]));
+          sendJson(response, 200, statusRes);
+        } catch (err) {
+          sendJson(response, err.status || 500, { error: err.message, code: err.code || "INTERNAL_ERROR" });
+        }
+        return;
+      }
+
       // 3.5 Pi 托管 Runner 管理端点（未注入 piRunnerManager 时统一返回 503）
       if (segments.length >= 4 && segments[2] === "pi") {
         if (segments.length === 4 && segments[3] === "models") {

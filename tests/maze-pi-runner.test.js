@@ -568,11 +568,14 @@ test("E2E --resume flow: syncs token-budget, waits on pending_approval without b
       });
       return;
     }
-    if (req.method === "GET" && url.pathname === "/api/external-play/resume-requests") {
+    if (req.method === "GET" && url.pathname === "/api/external-play/runner/resume-requests/req-approve-1") {
+      assert.equal(req.headers.authorization, "Bearer run_resume_tok");
       pollCount += 1;
       if (pollCount >= 2) resumeRequestStatus = "approved";
       sendJson(res, 200, {
-        requests: [{ request_id: "req-approve-1", run_id: "ext-res-1", status: resumeRequestStatus }]
+        request_id: "req-approve-1",
+        run_id: "ext-res-1",
+        status: resumeRequestStatus
       });
       return;
     }
@@ -796,10 +799,13 @@ test("PiRunnerManager: listModels, launch validation, dynamic config lookup, sto
       (err) => err.status === 409 && err.code === "RUNNER_ALREADY_ACTIVE"
     );
 
-    // 6. stopAllSync 同步终止子进程并删除临时 agent-dir（含 auth.json）
+    // 6. stopAllSync 同步终止子进程并删除临时 agent-dir（含 auth.json），且后续 promise 拒绝不得覆写为 failed
     mgr.stopAllSync();
     assert.equal(fs.existsSync(runnerPaths.agentDir), false);
     assert.equal(mgr.getStatus({ runId: "ext-mgr-1" }).runners[0].status, "stopped");
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(mgr.getStatus({ runId: "ext-mgr-1" }).runners[0].status, "stopped");
+    assert.equal(mgr.getStatus({ runId: "ext-mgr-1" }).runners[0].error, null);
 
     // 7. Group 席位数量不匹配报 409 CONFLICT
     mockExternalPlay.activeGroupId = "grp-mgr-1";
@@ -813,6 +819,186 @@ test("PiRunnerManager: listModels, launch validation, dynamic config lookup, sto
       (err) => err.status === 409 && err.code === "CONFLICT"
     );
   } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("Real-server --resume integration: runner polls /runner/resume-requests/:id cleanly across approval and superseded states", async () => {
+  const { ExternalPlayService } = require("../server/external-play");
+  const { createServerApp } = require("../server/app");
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mb-pi-real-resume-"));
+  const dataHome = path.join(tempRoot, "data-home");
+  fs.mkdirSync(dataHome, { recursive: true });
+
+  const service = new ExternalPlayService({ dataHome, port: 0, defaultMaxActions: 256 });
+  await service.initialize({ writeServerJson: false });
+  const app = createServerApp({ externalPlay: service });
+  const server = http.createServer(app.createRequestHandler());
+
+  await new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      service.publishListeningPort(server.address().port);
+      resolve();
+    });
+  });
+
+  try {
+    const port = server.address().port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. 创建真实 Token 局并认领 + 记入初始 2000 tokens
+    const run = await service.createRun({ maxTokens: 10000 });
+    const origSess = await service.handleControllerSession(service.mcpBootstrapNonce, { name: "orig-cli" });
+    const origCtrl = service.validateControllerToken(`Bearer ${origSess.controller_token}`);
+    await service.claimRun(origCtrl, { model_name: "gemini-3.5-flash-lite" }, "op-claim-real-resume");
+    await service.recordTokenUsage(run.runId, {
+      operation_id: "tok-init-real-resume",
+      event_kind: "turn",
+      delta: {
+        input_tokens: 1500,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 500,
+        reasoning_tokens: 100,
+        total_tokens: 2000,
+        turn_cost_usd: 0.0017
+      },
+      pricing_source: "catalog",
+      api_pricing: { model: "gemini-3.5-flash-lite", provider: "google", input: 0.3, output: 2.5, cache_read: 0.03, cache_write: 0 },
+      budget_exhausted: false,
+      exhausted_reason: null
+    });
+
+    // 2. 创建真实 resume 申请
+    const newSess = await service.handleControllerSession(service.mcpBootstrapNonce, { name: "pi-resume-cli" });
+    const newCtrl = service.validateControllerToken(`Bearer ${newSess.controller_token}`);
+    const resumePending = await service.createResumeRequest(newCtrl, run.runId);
+    const requestId = resumePending.request_id;
+    assert.equal(service.getResumeRequests().length, 1);
+
+    // 验证未鉴权访问 /runner/resume-requests/:id 返回 401
+    const unauthRes = await fetch(`${baseUrl}/api/external-play/runner/resume-requests/${encodeURIComponent(requestId)}`);
+    assert.equal(unauthRes.status, 401);
+
+    // 3. fake pi 首次 prompt 返回真实 request_id 的 pending_approval，审批后收到二次 prompt 并完成
+    const promptsFile = path.join(tempRoot, "real-resume-prompts.json");
+    const fakePi = createFakePiScript(tempRoot, `
+      const fs = require("fs");
+      const prompts = [];
+      let buf = "";
+      process.stdin.setEncoding("utf8");
+      process.stdin.on("data", (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf("\\n")) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const cmd = JSON.parse(line);
+          if (cmd.type !== "prompt") continue;
+          prompts.push({ message: cmd.message, initialUsedEnv: process.env.MAZEBENCH_PI_INITIAL_TOKENS_USED });
+          fs.writeFileSync(${JSON.stringify(promptsFile)}, JSON.stringify(prompts));
+          if (prompts.length === 1) {
+            process.stdout.write(JSON.stringify({
+              type: "tool_execution_end",
+              toolName: "mcp__mazebench__resume",
+              isError: false,
+              result: { content: [{ type: "text", text: JSON.stringify({ status: "pending_approval", request_id: ${JSON.stringify(requestId)}, run_id: ${JSON.stringify(run.runId)}, review_url: "/external-play" }) }] }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
+          } else {
+            process.stdout.write(JSON.stringify({
+              type: "message_end",
+              message: { role: "assistant", stopReason: "stop", usage: { input: 200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 300 } }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              type: "tool_execution_end",
+              toolName: "mcp__mazebench__up",
+              isError: false,
+              result: { content: [{ type: "text", text: JSON.stringify({ ended: true, outcome: "won" }) }] }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
+          }
+        }
+      });
+      process.stdin.on("end", () => process.exit(0));
+    `);
+
+    // 180ms 后通过真实 approveResumeRequest 批准（此时 getResumeRequests() 将变为空数组！）
+    setTimeout(async () => {
+      try {
+        await service.approveResumeRequest(requestId, { force: true });
+      } catch (_err) {}
+    }, 180);
+
+    const res = await runPiSession({
+      dataHome,
+      rootDir: ROOT_DIR,
+      piBin: fakePi,
+      model: "google-ai-ultra/gemini-3.5-flash-lite",
+      resumeRunId: run.runId,
+      resumePollIntervalMs: 50,
+      quiet: true
+    });
+
+    assert.equal(service.getResumeRequests().length, 0, "获批后待审批列表为空");
+    const runnerStatus = service.getResumeRequestStatusForRunner(requestId);
+    assert.deepEqual(Object.keys(runnerStatus).sort(), ["request_id", "run_id", "status"]);
+    assert.equal(runnerStatus.status, "approved");
+
+    const prompts = JSON.parse(fs.readFileSync(promptsFile, "utf8"));
+    assert.equal(prompts.length, 2, "真实服务端审批通过后 runner 必须向 pi 发送二次续跑 prompt");
+    assert.equal(prompts[0].initialUsedEnv, "2000");
+    assert.equal(res.status, "completed");
+    assert.equal(run.tokenUsage.total_tokens, 2300);
+
+    // 4. 验证 superseded 状态不会卡死，runner 会正常收口退出
+    const ctrlA = service.validateControllerToken(`Bearer ${(await service.handleControllerSession(service.mcpBootstrapNonce, { name: "cli-a" })).controller_token}`);
+    const ctrlB = service.validateControllerToken(`Bearer ${(await service.handleControllerSession(service.mcpBootstrapNonce, { name: "cli-b" })).controller_token}`);
+    const reqA = await service.createResumeRequest(ctrlA, run.runId);
+    const reqB = await service.createResumeRequest(ctrlB, run.runId);
+    await service.approveResumeRequest(reqB.request_id, { force: true });
+    assert.equal(service.getResumeRequestStatusForRunner(reqA.request_id).status, "superseded");
+
+    const supersededPi = createFakePiScript(tempRoot, `
+      let buf = "";
+      process.stdin.setEncoding("utf8");
+      process.stdin.on("data", (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf("\\n")) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const cmd = JSON.parse(line);
+          if (cmd.type === "prompt") {
+            process.stdout.write(JSON.stringify({
+              type: "tool_execution_end",
+              toolName: "mcp__mazebench__resume",
+              isError: false,
+              result: { content: [{ type: "text", text: JSON.stringify({ status: "pending_approval", request_id: ${JSON.stringify(reqA.request_id)}, run_id: ${JSON.stringify(run.runId)}, review_url: "/external-play" }) }] }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
+          }
+        }
+      });
+      process.stdin.on("end", () => process.exit(0));
+    `);
+
+    const supRes = await runPiSession({
+      dataHome,
+      rootDir: ROOT_DIR,
+      piBin: supersededPi,
+      model: "google-ai-ultra/gemini-3.5-flash-lite",
+      resumeRunId: run.runId,
+      resumePollIntervalMs: 40,
+      quiet: true
+    });
+    assert.equal(supRes.status, "completed");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    service.shutdown();
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });

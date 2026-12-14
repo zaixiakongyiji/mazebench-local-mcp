@@ -920,8 +920,39 @@ async function runTests() {
     assert.ok(lifecycleEvents.some((e) => e.type === "group_deleted" && e.groupId === grp.group_id));
     unsubscribe();
 
-    // 9. Restart recovery for token_limit & active token usage WAL replay
-    console.log("  [Test 9] Server restart recovery for token runs");
+    // 9. SSR 隔离验证：标准 max_actions 局不显示 token HUD 且注入 token_usage: null；max_tokens 局正常显示
+    console.log("  [Test 9] SSR spectator page hides token HUD on standard max_actions runs and shows it on max_tokens runs");
+    const stdRun = await service.createRun({ maxActions: 256 });
+    const stdHtmlRes = await fetch(`${baseUrl}/external-play/${encodeURIComponent(stdRun.runId)}`);
+    assert.equal(stdHtmlRes.status, 200);
+    const stdHtml = await stdHtmlRes.text();
+    assert.match(
+      stdHtml,
+      /<span id="spectator-token-hud"[^>]*\bhidden\b/,
+      "标准 max_actions 局的 #spectator-token-hud 必须带 hidden 属性"
+    );
+    const stdRunDataMatch = stdHtml.match(/window\.__EXTERNAL_PLAY_RUN__\s*=\s*(\{[\s\S]*?\});/);
+    assert.ok(stdRunDataMatch, "SSR 页面应注入 window.__EXTERNAL_PLAY_RUN__");
+    const stdRunData = JSON.parse(stdRunDataMatch[1]);
+    assert.equal(stdRunData.max_tokens, null);
+    assert.equal(stdRunData.token_usage, null, "无 token 上报的标准步数局不得注入非空 token_usage");
+    await stdRun.cancelRun();
+    await waitForTerminal(stdRun);
+    await service.deleteRun(stdRun.runId);
+
+    const tokSsrRun = await service.createRun({ maxTokens: 200000000 });
+    const tokHtmlRes = await fetch(`${baseUrl}/external-play/${encodeURIComponent(tokSsrRun.runId)}`);
+    assert.equal(tokHtmlRes.status, 200);
+    const tokHtml = await tokHtmlRes.text();
+    const tokHudTag = tokHtml.match(/<span id="spectator-token-hud"[^>]*>/);
+    assert.ok(tokHudTag && !/\bhidden\b/.test(tokHudTag[0]), "Token 限制局的 #spectator-token-hud 应默认可见");
+    assert.ok(tokHtml.includes("0 / 200M"), "Token 限制局初始 HUD 应展示 0 / 200M");
+    await tokSsrRun.cancelRun();
+    await waitForTerminal(tokSsrRun);
+    await service.deleteRun(tokSsrRun.runId);
+
+    // 10. Restart recovery for token_limit & active token usage WAL replay
+    console.log("  [Test 10] Server restart recovery for token runs");
     const restartRun = await service.createRun({ maxTokens: 2500 });
     const restartCtrl = await createController(service, "restart-tok-ctrl");
     await service.claimRun(restartCtrl, { model_name: "restart-tok-model" }, "op-restart-tok");
@@ -980,8 +1011,8 @@ async function runTests() {
       service2.shutdown();
     }
 
-    // 10. Leaderboard & Diagnostics (agent-runs.js)
-    console.log("  [Test 10] Leaderboard token_limited scope & getRunDiagnostics");
+    // 11. Leaderboard & Diagnostics (agent-runs.js)
+    console.log("  [Test 11] Leaderboard token_limited scope & getRunDiagnostics");
     const origDataHome = process.env.MAZEBENCH_DATA_HOME;
     process.env.MAZEBENCH_DATA_HOME = dataHome;
     try {
