@@ -741,9 +741,14 @@ function startPiSession(options = {}) {
       clearTimeout(resumePollTimer);
       resumePollTimer = null;
     }
-    if (!cleanupDone) {
+    if (!isolatedPaths || cleanupDone) {
+      return;
+    }
+    cleanupIsolatedEnvironment(isolatedPaths);
+    const agentStillExists = Boolean(isolatedPaths.agentDir && fs.existsSync(isolatedPaths.agentDir));
+    const rootStillExists = Boolean(isolatedPaths.runnerRoot && fs.existsSync(isolatedPaths.runnerRoot));
+    if (!agentStillExists && !rootStillExists) {
       cleanupDone = true;
-      cleanupIsolatedEnvironment(isolatedPaths);
     }
   };
 
@@ -889,6 +894,18 @@ function startPiSession(options = {}) {
     let maxTokens = explicitMaxTokens || 0;
     let initialTokensUsed = 0;
 
+    if (stopped) {
+      return {
+        runner_id: effectiveRunnerId,
+        run_id: resumeRunId || null,
+        status: "stopped",
+        ended: false,
+        outcome: null,
+        tokens_used: initialTokensUsed,
+        zero_usage_warning: false
+      };
+    }
+
     if (createRunFlag) {
       const targetBudget = explicitMaxTokens || DEFAULT_MAX_TOKENS;
       maxTokens = targetBudget;
@@ -947,6 +964,18 @@ function startPiSession(options = {}) {
     const invocation = resolvePiInvocation(options.piBin);
     if (!invocation) {
       throw new Error("Pi CLI (@earendil-works/pi-coding-agent) not found. Install it globally or set MAZEBENCH_PI_BIN.");
+    }
+
+    if (stopped) {
+      return {
+        runner_id: effectiveRunnerId,
+        run_id: resumeRunId || null,
+        status: "stopped",
+        ended: false,
+        outcome: null,
+        tokens_used: initialTokensUsed,
+        zero_usage_warning: false
+      };
     }
 
     // 执行绝对隔离目录准备

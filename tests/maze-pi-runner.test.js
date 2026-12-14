@@ -14,6 +14,7 @@ const {
   parseTokenAmount,
   parseCliArgs,
   resolvePiInvocation,
+  startPiSession,
   runPiSession
 } = require("../scripts/maze-pi-runner");
 const { PiRunnerManager, RUNNER_STATUSES } = require("../server/pi-runner-manager");
@@ -999,6 +1000,114 @@ test("Real-server --resume integration: runner polls /runner/resume-requests/:id
   } finally {
     await new Promise((resolve) => server.close(resolve));
     service.shutdown();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("Startup stop() race: cancelling during in-flight auth or pre-spawn HTTP neither creates orphaned runs nor leaks auth.json", async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mb-pi-stop-race-"));
+  const dataHome = path.join(tempRoot, "data-home");
+  const sourcePiDir = path.join(tempRoot, "source-pi");
+  fs.mkdirSync(dataHome, { recursive: true });
+  fs.mkdirSync(sourcePiDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sourcePiDir, "auth.json"),
+    JSON.stringify({ "google-ai-ultra": { type: "oauth", access: "secret-never-leak" } }),
+    "utf8"
+  );
+
+  let createRunCalls = 0;
+  let authRequestStarted;
+  const authStartedPromise = new Promise((resolve) => { authRequestStarted = resolve; });
+  let releaseAuth;
+  const authGate = new Promise((resolve) => { releaseAuth = resolve; });
+
+  let runsRequestStarted;
+  const runsStartedPromise = new Promise((resolve) => { runsRequestStarted = resolve; });
+  let releaseRuns;
+  const runsGate = new Promise((resolve) => { releaseRuns = resolve; });
+
+  let delayAuth = true;
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => { raw += chunk; });
+    req.on("end", async () => {
+      const send = (status, body) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      if (req.method === "POST" && req.url === "/api/external-play/runner/session") {
+        if (delayAuth) {
+          authRequestStarted();
+          await authGate;
+        }
+        return send(200, { runner_token: "run_stop_race_tok", runner_id: "race-runner" });
+      }
+      if (req.method === "POST" && req.url === "/api/external-play/runs") {
+        createRunCalls += 1;
+        return send(201, { run_id: "ext-orphaned-should-not-exist", max_tokens: 5000 });
+      }
+      if (req.method === "GET" && req.url === "/api/external-play/runs") {
+        runsRequestStarted();
+        await runsGate;
+        return send(200, { active_run_id: null, runs: [] });
+      }
+      return send(404, { error: "not found" });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  fs.writeFileSync(
+    path.join(dataHome, "server.json"),
+    JSON.stringify({ url: `http://127.0.0.1:${port}`, instance_id: "srv-stop-race", runner_bootstrap_nonce: "nonce-stop-race" }),
+    "utf8"
+  );
+
+  try {
+    const fakePi = createFakePiScript(tempRoot, "process.exit(0);");
+
+    // 场景 A：authenticateRunnerSession 在途时调用 stop()，不得建局、不得写入 auth.json
+    const handleA = startPiSession({
+      dataHome,
+      rootDir: ROOT_DIR,
+      sourcePiAgentDir: sourcePiDir,
+      piBin: fakePi,
+      model: "google-ai-ultra/gemini-3.5-flash-lite",
+      createRun: true,
+      maxTokens: 5000,
+      quiet: true
+    });
+    await authStartedPromise;
+    await handleA.stop();
+    releaseAuth();
+    const resA = await handleA.promise;
+    assert.equal(resA.status, "stopped");
+    assert.equal(createRunCalls, 0, "stop() during auth must prevent orphaned createRun");
+    assert.equal(handleA.getPaths(), null, "stop() before prepareIsolatedEnvironment must not create agent-dir");
+
+    // 场景 B：GET /api/external-play/runs 在途时调用 stop()，不得进入 prepareIsolatedEnvironment 泄露 auth.json
+    delayAuth = false;
+    const handleB = startPiSession({
+      dataHome,
+      rootDir: ROOT_DIR,
+      sourcePiAgentDir: sourcePiDir,
+      piBin: fakePi,
+      model: "google-ai-ultra/gemini-3.5-flash-lite",
+      quiet: true
+    });
+    await runsStartedPromise;
+    await handleB.stop();
+    releaseRuns();
+    const resB = await handleB.promise;
+    assert.equal(resB.status, "stopped");
+    assert.equal(handleB.getPaths(), null, "stop() during pre-spawn GET /runs must not write auth.json");
+
+    const piRunnersRoot = path.join(dataHome, "external-runs", "_pi-runners");
+    const leftovers = fs.existsSync(piRunnersRoot) ? fs.readdirSync(piRunnersRoot) : [];
+    assert.deepEqual(leftovers, [], "No _pi-runners directories or auth.json may remain on disk");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });

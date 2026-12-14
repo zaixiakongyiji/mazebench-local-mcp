@@ -439,7 +439,6 @@ class ExternalPlayService {
     this.admissionMutex = new AsyncMutex();
     this.credentialMutex = new AsyncMutex();
     this._lifecycleListeners = new Set();
-    this._shutdownDone = false;
 
     // Map of runId -> RunInstance
     this.runs = new Map();
