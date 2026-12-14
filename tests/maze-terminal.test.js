@@ -42,6 +42,7 @@ const {
   GAME_WON_GEM_COUNT,
   isGameWon,
   loadMazeEngine,
+  loadMazeSolver,
   normalizeGameWonGemCount,
   replayActionCommands,
   renderScreen,
@@ -2710,6 +2711,212 @@ function syntheticFloor(width, height) {
   assert.equal(runtimeActors[28].groupId, "M1");
   assert.equal(runtimeActors[28].x, 10);
   assert.equal(runtimeActors[28].y, 14);
+}
+
+{
+  // P1-1a: loadMazeEngine / loadMazeSolver cache reuse & global.window recovery
+  const engineA = loadMazeEngine();
+  const engineB = loadMazeEngine();
+  assert.equal(engineA, engineB, "loadMazeEngine must reuse cached instance when script file is unchanged");
+
+  const solverA = loadMazeSolver();
+  const solverB = loadMazeSolver();
+  assert.equal(solverA, solverB, "loadMazeSolver must reuse cached instance when script file is unchanged");
+
+  const prevWindow = global.window;
+  global.window = {};
+  assert.equal(
+    loadMazeEngine(),
+    engineA,
+    "loadMazeEngine must restore cached MazeEngine even if global.window was replaced"
+  );
+  assert.equal(global.window.MazeEngine, engineA);
+  assert.equal(
+    loadMazeSolver(),
+    solverA,
+    "loadMazeSolver must restore cached MazeSolver even if global.window was replaced"
+  );
+  assert.equal(global.window.MazeSolver, solverA);
+  global.window = prevWindow;
+}
+
+{
+  // P1-1a: createTerminalContext world metadata cache isolation (no worldRevision collision,
+  // non-leaking mutable arrays/Sets, and consistent disk/revision caching)
+  const makeCustomBundle = ({ worldRevision, cloneGroupId, weightlessGroupId }) => {
+    const levelState = {
+      gameId: "maze",
+      levelId: "level_AxA",
+      levelLabel: "Level AxA",
+      sourceFileName: "custom.txt",
+      width: 3,
+      height: 1,
+      terrain: syntheticFloor(3, 1),
+      actors: [
+        { type: "player", x: 0, y: 0, elevation: 0, removed: false },
+        { type: "clone", groupId: cloneGroupId, x: 1, y: 0, elevation: 0, removed: false },
+        { type: "weightless_box", groupId: weightlessGroupId, x: 2, y: 0, elevation: 0, removed: false }
+      ]
+    };
+    const bundle = {
+      defaultLevelId: "level_AxA",
+      game: { id: "maze", name: "Custom Maze" },
+      levels: [{ id: "level_AxA", label: "Level AxA", fileName: "custom.txt" }],
+      levelStates: { level_AxA: levelState }
+    };
+    if (worldRevision !== undefined) {
+      bundle.worldRevision = worldRevision;
+    }
+    return bundle;
+  };
+
+  // Distinct custom bundles without worldRevision (undefined, "", null) must never collide
+  const bundleNoRevA = makeCustomBundle({ cloneGroupId: "c901", weightlessGroupId: "M901" });
+  const bundleNoRevB = makeCustomBundle({ worldRevision: "", cloneGroupId: "c902", weightlessGroupId: "M902" });
+  const bundleNoRevC = makeCustomBundle({ worldRevision: null, cloneGroupId: "c903", weightlessGroupId: "M903" });
+
+  const ctxA = createContext({ levelId: "level_AxA", worldBundle: bundleNoRevA });
+  const ctxB = createContext({ levelId: "level_AxA", worldBundle: bundleNoRevB });
+  const ctxC = createContext({ levelId: "level_AxA", worldBundle: bundleNoRevC });
+
+  assert.equal(ctxA.options.observationJsonNames.includes("clone_c901"), true);
+  assert.equal(ctxA.options.observationJsonNames.includes("clone_c902"), false);
+  assert.equal(ctxA.options.observationJsonNames.includes("weightless_push_box_M901"), true);
+  assert.equal(ctxA.options.observationJsonNames.includes("weightless_push_box_M902"), false);
+  assert.ok(ctxA.options.observationGlyphCatalog.pairFor("clone", "clone_c901"));
+  assert.equal(ctxA.options.observationGlyphCatalog.pairFor("clone", "clone_c902"), null);
+
+  assert.equal(ctxB.options.observationJsonNames.includes("clone_c902"), true);
+  assert.equal(ctxB.options.observationJsonNames.includes("clone_c901"), false);
+  assert.equal(ctxB.options.observationJsonNames.includes("weightless_push_box_M902"), true);
+  assert.equal(ctxB.options.observationJsonNames.includes("weightless_push_box_M901"), false);
+  assert.ok(ctxB.options.observationGlyphCatalog.pairFor("clone", "clone_c902"));
+  assert.equal(ctxB.options.observationGlyphCatalog.pairFor("clone", "clone_c901"), null);
+
+  assert.equal(ctxC.options.observationJsonNames.includes("clone_c903"), true);
+  assert.equal(ctxC.options.observationJsonNames.includes("clone_c901"), false);
+  assert.ok(ctxC.options.observationGlyphCatalog.pairFor("weightless_box", "weightless_push_box_M903"));
+
+  // Mutating returned observationJsonNames or glyph catalog maps must not pollute cache
+  ctxA.options.observationJsonNames.push("injected_polluted_name");
+  ctxA.options.observationGlyphCatalog.clones.clear();
+  const ctxA2 = createContext({ levelId: "level_AxA", worldBundle: bundleNoRevA });
+  assert.equal(ctxA2.options.observationJsonNames.includes("injected_polluted_name"), false);
+  assert.ok(ctxA2.options.observationGlyphCatalog.pairFor("clone", "clone_c901"));
+
+  // Revision-keyed bundle cache isolation & non-pollution
+  const revBundle1 = makeCustomBundle({
+    worldRevision: "rev-test-alpha-0001",
+    cloneGroupId: "c911",
+    weightlessGroupId: "M911"
+  });
+  const revBundle2 = makeCustomBundle({
+    worldRevision: "rev-test-beta-0002",
+    cloneGroupId: "c912",
+    weightlessGroupId: "M912"
+  });
+  const revCtx1 = createContext({ levelId: "level_AxA", worldBundle: revBundle1 });
+  const revCtx2 = createContext({ levelId: "level_AxA", worldBundle: revBundle2 });
+  assert.equal(revCtx1.options.observationJsonNames.includes("clone_c911"), true);
+  assert.equal(revCtx1.options.observationJsonNames.includes("clone_c912"), false);
+  assert.equal(revCtx2.options.observationJsonNames.includes("clone_c912"), true);
+  assert.equal(revCtx2.options.observationJsonNames.includes("clone_c911"), false);
+
+  revCtx1.options.observationJsonNames.push("rev_polluted_name");
+  const revCtx1Again = createContext({ levelId: "level_AxA", worldBundle: revBundle1 });
+  assert.equal(revCtx1Again.options.observationJsonNames.includes("rev_polluted_name"), false);
+  assert.equal(revCtx1Again.options.observationJsonNames.includes("clone_c911"), true);
+
+  // Disk world metadata cache consistency & non-pollution
+  const diskCtx1 = createContext({ levelId: "level_HxI" });
+  const diskNamesSnapshot = diskCtx1.options.observationJsonNames.slice();
+  diskCtx1.options.observationJsonNames.push("disk_polluted_name");
+  const diskCtx2 = createContext({ levelId: "level_HxI" });
+  assert.deepEqual(diskCtx2.options.observationJsonNames, diskNamesSnapshot);
+  assert.equal(diskCtx2.options.observationJsonNames.includes("disk_polluted_name"), false);
+}
+
+{
+  // P1-1b: server/maze-levels.js getLevelState cache isolation, room swap safety & loadText invalidation
+  const { createMazeLevelService } = require(path.join(ROOT_DIR, "server", "maze-levels.js"));
+  const tempGamesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mazebench-level-cache-"));
+  try {
+    let injectedRawLevel = ". # p\n";
+    const mockWorldMaps = {
+      buildMazeFallbackLevelFileName: () => "fallback.txt",
+      buildMazeWorldLevel: (_gameId, levelId, opts = {}) => ({
+        fileName: opts.fileName || "room.txt",
+        id: levelId,
+        label: levelId
+      }),
+      buildMazeWorldMapState: () => ({}),
+      defaultLevelIdForGame: () => "level_AxA",
+      isMazeFamilyGameId: (id) => id === "maze",
+      isMazeWorldLevelId: (_id, levelId) => /^level_[A-Z]x[A-Z]$/.test(levelId),
+      mazeLevelLabel: (_id, levelId) => levelId,
+      worldConfigForGame: () => ({
+        worldSize: { width: 2, height: 1 },
+        levelSize: { width: 16, height: 16 },
+        cameraView: { width: 3, height: 1 },
+        worldColumns: ["A", "B"],
+        worldRows: ["A"],
+        gridWidth: 16,
+        gridHeight: 16,
+        authorDefaultWidth: 3,
+        authorDefaultHeight: 1
+      })
+    };
+    const levelService = createMazeLevelService({
+      buildGameAssetUrl: () => "",
+      buildMazePreviewData: () => ({ previewUrl: null }),
+      gamesDir: tempGamesRoot,
+      listTopLevelFiles: () => [],
+      loadJson: () => null,
+      loadText: () => injectedRawLevel,
+      resolveGameAssetPath: () => null,
+      rootDir: tempGamesRoot,
+      titleCase: (value) => String(value),
+      worldMaps: mockWorldMaps
+    });
+    const mockGame = {
+      id: "maze",
+      parser: {
+        rules: { block_adder: "+", separator: " " },
+        objects: {
+          floor: { token: "." },
+          wall: { token: "#" },
+          player: { token: "p" },
+          gem: { token: "G" }
+        }
+      },
+      worldMap: { byPosition: new Map() }
+    };
+    const levelA = { id: "level_AxA", label: "Room AxA", fileName: "shared.txt" };
+    const levelB = { id: "level_BxA", label: "Room BxA", fileName: "shared.txt" };
+
+    // 1. Returned state must be an independent clone (structuredClone)
+    const state1 = levelService.getLevelState(mockGame, levelA);
+    state1.terrain[0][0].type = "mutated_terrain";
+    state1.actors.push({ type: "mutated_actor", x: 0, y: 0, elevation: 0 });
+    const state2 = levelService.getLevelState(mockGame, levelA);
+    assert.equal(state2.terrain[0][0].type, "floor", "mutating returned level state must not pollute cache");
+    assert.equal(state2.actors.length, 1);
+    assert.equal(state2.levelId, "level_AxA");
+    assert.equal(state2.levelLabel, "Room AxA");
+
+    // 2. Room swap (same fileName & rawLevel, different level.id / level.label) must not return stale metadata
+    const swappedState = levelService.getLevelState(mockGame, levelB);
+    assert.equal(swappedState.levelId, "level_BxA");
+    assert.equal(swappedState.levelLabel, "Room BxA");
+
+    // 3. Injected loadText changes must invalidate cache immediately without touching disk mtime
+    injectedRawLevel = ". G p\n";
+    const updatedState = levelService.getLevelState(mockGame, levelA);
+    assert.equal(updatedState.actors.some((actor) => actor.type === "gem"), true);
+    assert.equal(updatedState.terrain[0][1].type, "floor");
+  } finally {
+    fs.rmSync(tempGamesRoot, { recursive: true, force: true });
+  }
 }
 
 console.log("maze terminal tests passed");

@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const vm = require("vm");
 const Ajv2020 = require("ajv/dist/2020");
 const addFormats = require("ajv-formats");
 const standaloneCode = require("ajv/dist/standalone").default || require("ajv/dist/standalone");
@@ -10,6 +11,7 @@ const esbuild = require("esbuild");
 
 const ROOT_DIR = path.resolve(__dirname, "..");
 const OUTPUT_PATH = path.join(ROOT_DIR, "shared", "validators.standalone.js");
+const PUBLIC_OUTPUT_PATH = path.join(ROOT_DIR, "public", "validators.standalone.js");
 
 const bundleSchema = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -773,7 +775,7 @@ const bundleSchema = {
   }
 };
 
-function buildValidators() {
+function compileStandaloneValidators(mapping) {
   const ajv = new Ajv2020({
     allErrors: true,
     strict: false,
@@ -781,30 +783,21 @@ function buildValidators() {
     code: { source: true, esm: false }
   });
   addFormats(ajv);
-
   ajv.addSchema(bundleSchema, "https://mazebench.dev/schemas/bundle.json");
+  return standaloneCode(ajv, mapping);
+}
 
-  const mapping = {
-    validateJournalRecord: "https://mazebench.dev/schemas/bundle.json#/$defs/journal_record",
-    validateActionRecord: "https://mazebench.dev/schemas/bundle.json#/$defs/action_record_v1",
-    validateViewerState: "https://mazebench.dev/schemas/bundle.json#/$defs/viewer_state_v1",
-    validateViewerTransition: "https://mazebench.dev/schemas/bundle.json#/$defs/action_record_v1/properties/viewer_transition",
-    validateSummary: "https://mazebench.dev/schemas/bundle.json#/$defs/summary_v1",
-    validateSSEEvent: "https://mazebench.dev/schemas/bundle.json#/$defs/sse_event",
-    validateManifest: "https://mazebench.dev/schemas/bundle.json#/$defs/manifest_payload",
-    validateMcpCallResult: "https://mazebench.dev/schemas/bundle.json#/$defs/mcp_call_result",
-    validateActionMessage: "https://mazebench.dev/schemas/bundle.json#/$defs/action_message_payload",
-    validateSanitizedStatus: "https://mazebench.dev/schemas/bundle.json#/$defs/sanitized_status_payload",
-    validateFinalResponse: "https://mazebench.dev/schemas/bundle.json#/$defs/final_response_payload",
-    validateErrorPayload: "https://mazebench.dev/schemas/bundle.json#/$defs/error_payload_safe",
-    validateRunGroupManifest: "https://mazebench.dev/schemas/bundle.json#/$defs/run_group_manifest_v1",
-    validateRunGroupResult: "https://mazebench.dev/schemas/bundle.json#/$defs/run_group_result_v1"
-  };
+function buildHelperCode({ allowNodeCrypto }) {
+  const hashBlock = allowNodeCrypto
+    ? `  const _nodeCrypto = typeof require === "function" ? (function() { try { return require("crypto"); } catch (_e) { return null; } })() : null;
+  if (_nodeCrypto) {
+    return _nodeCrypto.createHash("sha256").update(canonicalJson, "utf8").digest("hex");
+  }
+  return "";`
+    : `  void canonicalJson;
+  return "";`;
 
-  const rawCode = standaloneCode(ajv, mapping);
-
-  // Package helpers and canonical JCS hashing with the standalone validators
-  const helperCode = `
+  return `
 // RFC 8785 JSON Canonicalization Scheme (JCS)
 function canonicalizeJson(obj) {
   if (obj === null || typeof obj !== "object") {
@@ -825,7 +818,6 @@ function canonicalizeJson(obj) {
 
 // Compute deterministic SHA-256 hash of canonical JCS viewer state v1
 function computeViewerStateHash(viewerState) {
-  const _nodeCrypto = typeof require === "function" ? (function() { try { return require("crypto"); } catch (_e) { return null; } })() : null;
   function quantize(val) {
     if (typeof val === "number") {
       if (!Number.isFinite(val)) throw new TypeError("Non-finite float in viewer_state");
@@ -877,62 +869,14 @@ function computeViewerStateHash(viewerState) {
     world_bundle_digest: viewerState.world_bundle_digest
   };
   const canonicalJson = canonicalizeJson(cleanState);
-  if (_nodeCrypto) {
-    return _nodeCrypto.createHash("sha256").update(canonicalJson, "utf8").digest("hex");
-  }
-  return "";
+${hashBlock}
 }
 `;
+}
 
-  const combinedSource = "var module = typeof module !== 'undefined' ? module : { exports: {} };\n" +
-    "var exports = module.exports;\n" +
-    rawCode + "\n" + helperCode + "\n" +
-    "module.exports.canonicalizeJson = canonicalizeJson;\n" +
-    "module.exports.computeViewerStateHash = computeViewerStateHash;\n" +
-    "module.exports.BUNDLE_SCHEMA = " + JSON.stringify(bundleSchema) + ";\n" +
-    "if (typeof window !== 'undefined') { window.Validators = module.exports; }\n" +
-    "if (typeof globalThis !== 'undefined') { globalThis.Validators = module.exports; }\n";
-
-  const tempEntry = path.join(ROOT_DIR, "scripts", ".temp-validator-entry.js");
-  try {
-    fs.writeFileSync(tempEntry, combinedSource, "utf8");
-    // 1. Build Node CJS bundle
-    const buildResult = esbuild.buildSync({
-      entryPoints: [tempEntry],
-      outfile: OUTPUT_PATH,
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      target: "node18",
-      minify: false
-    });
-
-    if (buildResult.errors && buildResult.errors.length > 0) {
-      throw new Error("esbuild bundling failed: " + JSON.stringify(buildResult.errors));
-    }
-
-    // 2. Build Browser IIFE bundle for public/validators.standalone.js
-    const publicOut = path.join(ROOT_DIR, "public", "validators.standalone.js");
-    esbuild.buildSync({
-      entryPoints: [tempEntry],
-      outfile: publicOut,
-      bundle: true,
-      platform: "browser",
-      format: "iife",
-      globalName: "Validators",
-      external: ["crypto"],
-      target: "es2020",
-      minify: false
-    });
-  } finally {
-    if (fs.existsSync(tempEntry)) {
-      fs.unlinkSync(tempEntry);
-    }
-  }
-
-  // Scan output for any bare require() to external npm packages (ignoring string literals)
-  const outputCode = fs.readFileSync(OUTPUT_PATH, "utf8");
-  // Strip comments and double/single quoted strings, template literals
+function assertNoForbiddenBareRequires(bundlePath, allowedBuiltins) {
+  const outputCode = fs.readFileSync(bundlePath, "utf8");
+  // 剥离注释与字符串字面量后再扫描裸 require 调用
   const strippedCode = outputCode
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\/\/.*/g, "")
@@ -941,25 +885,171 @@ function computeViewerStateHash(viewerState) {
     .replace(/`(?:\\.|[^`\\])*`/g, "``");
 
   const bareRequireMatches = strippedCode.match(/(?:^|[^\w$.])require\s*\(\s*["']([^"']+)["']\s*\)/g) || [];
-  const allowedBuiltins = new Set(["crypto", "path", "fs", "os", "util", "stream", "buffer", "events"]);
-
   for (const reqMatch of bareRequireMatches) {
     const match = reqMatch.match(/require\s*\(\s*["']([^"']+)["']\s*\)/);
     if (!match) continue;
     const pkg = match[1];
     if (!pkg.startsWith(".") && !pkg.startsWith("/") && !allowedBuiltins.has(pkg)) {
-      throw new Error(`Forbidden external require found in standalone bundle: ${pkg}`);
+      throw new Error(`Forbidden external require found in standalone bundle (${bundlePath}): ${pkg}`);
+    }
+  }
+}
+
+function buildValidators() {
+  const nodeMapping = {
+    validateJournalRecord: "https://mazebench.dev/schemas/bundle.json#/$defs/journal_record",
+    validateActionRecord: "https://mazebench.dev/schemas/bundle.json#/$defs/action_record_v1",
+    validateViewerState: "https://mazebench.dev/schemas/bundle.json#/$defs/viewer_state_v1",
+    validateViewerTransition: "https://mazebench.dev/schemas/bundle.json#/$defs/action_record_v1/properties/viewer_transition",
+    validateSummary: "https://mazebench.dev/schemas/bundle.json#/$defs/summary_v1",
+    validateSSEEvent: "https://mazebench.dev/schemas/bundle.json#/$defs/sse_event",
+    validateManifest: "https://mazebench.dev/schemas/bundle.json#/$defs/manifest_payload",
+    validateMcpCallResult: "https://mazebench.dev/schemas/bundle.json#/$defs/mcp_call_result",
+    validateActionMessage: "https://mazebench.dev/schemas/bundle.json#/$defs/action_message_payload",
+    validateSanitizedStatus: "https://mazebench.dev/schemas/bundle.json#/$defs/sanitized_status_payload",
+    validateFinalResponse: "https://mazebench.dev/schemas/bundle.json#/$defs/final_response_payload",
+    validateErrorPayload: "https://mazebench.dev/schemas/bundle.json#/$defs/error_payload_safe",
+    validateRunGroupManifest: "https://mazebench.dev/schemas/bundle.json#/$defs/run_group_manifest_v1",
+    validateRunGroupResult: "https://mazebench.dev/schemas/bundle.json#/$defs/run_group_result_v1"
+  };
+
+  // 浏览器包仅编译前端与 E2E 所需的 3 个校验器，不打包其余 11 个服务端校验器与 BUNDLE_SCHEMA
+  const browserMapping = {
+    validateViewerState: "https://mazebench.dev/schemas/bundle.json#/$defs/viewer_state_v1",
+    validateViewerTransition: "https://mazebench.dev/schemas/bundle.json#/$defs/action_record_v1/properties/viewer_transition",
+    validateSummary: "https://mazebench.dev/schemas/bundle.json#/$defs/summary_v1"
+  };
+
+  const nodeRawCode = compileStandaloneValidators(nodeMapping);
+  const browserRawCode = compileStandaloneValidators(browserMapping);
+
+  const nodeCombinedSource = "var module = typeof module !== 'undefined' ? module : { exports: {} };\n" +
+    "var exports = module.exports;\n" +
+    nodeRawCode + "\n" + buildHelperCode({ allowNodeCrypto: true }) + "\n" +
+    "module.exports.canonicalizeJson = canonicalizeJson;\n" +
+    "module.exports.computeViewerStateHash = computeViewerStateHash;\n" +
+    "module.exports.BUNDLE_SCHEMA = " + JSON.stringify(bundleSchema) + ";\n" +
+    "if (typeof window !== 'undefined') { window.Validators = module.exports; }\n" +
+    "if (typeof globalThis !== 'undefined') { globalThis.Validators = module.exports; }\n";
+
+  const browserCombinedSource = "var module = typeof module !== 'undefined' ? module : { exports: {} };\n" +
+    "var exports = module.exports;\n" +
+    browserRawCode + "\n" + buildHelperCode({ allowNodeCrypto: false }) + "\n" +
+    "module.exports.canonicalizeJson = canonicalizeJson;\n" +
+    "module.exports.computeViewerStateHash = computeViewerStateHash;\n" +
+    "if (typeof window !== 'undefined') { window.Validators = module.exports; }\n" +
+    "if (typeof globalThis !== 'undefined') { globalThis.Validators = module.exports; }\n";
+
+  const tempNodeEntry = path.join(ROOT_DIR, "scripts", ".temp-validator-node-entry.js");
+  const tempBrowserEntry = path.join(ROOT_DIR, "scripts", ".temp-validator-browser-entry.js");
+  const extraNodePaths = process.env.NODE_PATH
+    ? process.env.NODE_PATH.split(path.delimiter).filter(Boolean)
+    : [];
+  const esbuildPathOptions = extraNodePaths.length > 0 ? { nodePaths: extraNodePaths } : {};
+  try {
+    fs.writeFileSync(tempNodeEntry, nodeCombinedSource, "utf8");
+    fs.writeFileSync(tempBrowserEntry, browserCombinedSource, "utf8");
+
+    // 1. Build Node CJS bundle (full 14 validators + helpers + BUNDLE_SCHEMA, unminified)
+    const buildResult = esbuild.buildSync({
+      entryPoints: [tempNodeEntry],
+      outfile: OUTPUT_PATH,
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      target: "node18",
+      minify: false,
+      ...esbuildPathOptions
+    });
+
+    if (buildResult.errors && buildResult.errors.length > 0) {
+      throw new Error("esbuild node bundling failed: " + JSON.stringify(buildResult.errors));
+    }
+
+    // 2. Build Browser IIFE bundle (slim 5 exports, minified)
+    const browserBuildResult = esbuild.buildSync({
+      entryPoints: [tempBrowserEntry],
+      outfile: PUBLIC_OUTPUT_PATH,
+      bundle: true,
+      platform: "browser",
+      format: "iife",
+      globalName: "Validators",
+      target: "es2020",
+      minify: true,
+      ...esbuildPathOptions
+    });
+
+    if (browserBuildResult.errors && browserBuildResult.errors.length > 0) {
+      throw new Error("esbuild browser bundling failed: " + JSON.stringify(browserBuildResult.errors));
+    }
+  } finally {
+    if (fs.existsSync(tempNodeEntry)) {
+      fs.unlinkSync(tempNodeEntry);
+    }
+    if (fs.existsSync(tempBrowserEntry)) {
+      fs.unlinkSync(tempBrowserEntry);
     }
   }
 
+  const allowedNodeBuiltins = new Set(["crypto", "path", "fs", "os", "util", "stream", "buffer", "events"]);
+  assertNoForbiddenBareRequires(OUTPUT_PATH, allowedNodeBuiltins);
+  assertNoForbiddenBareRequires(PUBLIC_OUTPUT_PATH, new Set());
+
   smokeTestBundle();
-  console.log(`build:validators successfully generated and verified ${OUTPUT_PATH}`);
+  const nodeBytes = fs.statSync(OUTPUT_PATH).size;
+  const browserBytes = fs.statSync(PUBLIC_OUTPUT_PATH).size;
+  console.log(
+    `build:validators successfully generated and verified ${OUTPUT_PATH} (${nodeBytes} bytes) and ${PUBLIC_OUTPUT_PATH} (${browserBytes} bytes)`
+  );
 }
 
 function smokeTestBundle() {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mazebench-val-test-"));
   const tempBundlePath = path.join(tempDir, "validators.standalone.js");
   fs.copyFileSync(OUTPUT_PATH, tempBundlePath);
+
+  const viewerState = {
+    v: 1,
+    action_seq: 0,
+    current_room: "level_HxI",
+    player: { x: 4.123456, y: -0, elevation: 1 },
+    pitch: 1,
+    yaw: 0,
+    actors: [
+      { id: "level_HxI:actor:1", type: "boulder", x: 2, y: 3, elevation: 0, removed: false },
+      { id: "level_HxI:actor:0", type: "boulder", x: 1, y: 1, elevation: 0, removed: false }
+    ],
+    gems: [
+      { id: "level_HxI:gem:4,5,0", collected: false, removed: false }
+    ],
+    collected_gems: [],
+    terrain_overrides: [],
+    world_bundle_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  };
+
+  const validSummaryWithoutNovelty = {
+    summary_schema_version: 1,
+    run_id: "ext-12345678-abcd-ef01-2345-6789abcdef01",
+    outcome: "won",
+    is_partial: false,
+    started_at: "2026-08-25T12:00:00.000Z",
+    ended_at: "2026-08-25T12:01:00.000Z",
+    elapsed_seconds: 60,
+    gems_collected: 10,
+    gems_total: 90,
+    rooms_visited: 3,
+    rooms_total: 256,
+    actions_total: 42,
+    declared_cli: "smoke-cli",
+    declared_model: "smoke-model",
+    route: ["level_HxI"],
+    progress_curve: [{ action_seq: 0, gems: 0, rooms: 1 }]
+  };
+
+  const validSummaryWithNovelty = {
+    ...validSummaryWithoutNovelty,
+    novelty: 68
+  };
 
   try {
     const v = require(tempBundlePath);
@@ -1001,28 +1091,155 @@ function smokeTestBundle() {
       throw new Error("Smoke test failed: invalid run_id pattern was accepted!");
     }
 
-    // 4. Test computeViewerStateHash
-    const viewerState = {
-      v: 1,
-      action_seq: 0,
-      current_room: "level_HxI",
-      player: { x: 4.123456, y: -0, elevation: 1 },
-      pitch: 1,
-      yaw: 0,
-      actors: [
-        { id: "level_HxI:actor:1", type: "boulder", x: 2, y: 3, elevation: 0, removed: false },
-        { id: "level_HxI:actor:0", type: "boulder", x: 1, y: 1, elevation: 0, removed: false }
-      ],
-      gems: [
-        { id: "level_HxI:gem:4,5,0", collected: false, removed: false }
-      ],
-      collected_gems: [],
-      terrain_overrides: [],
-      world_bundle_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    };
+    // 4. Test computeViewerStateHash and Node summary_v1 novelty compatibility
     const hash = v.computeViewerStateHash(viewerState);
     if (!hash || hash.length !== 64) {
       throw new Error("Smoke test failed: computeViewerStateHash output invalid: " + hash);
+    }
+    if (!v.BUNDLE_SCHEMA || !v.BUNDLE_SCHEMA.$defs) {
+      throw new Error("Smoke test failed: Node bundle missing BUNDLE_SCHEMA");
+    }
+    if (!v.validateSummary(validSummaryWithoutNovelty)) {
+      throw new Error("Smoke test failed: Node bundle rejected legacy summary without novelty");
+    }
+    if (!v.validateSummary(validSummaryWithNovelty)) {
+      throw new Error("Smoke test failed: Node bundle rejected summary with novelty");
+    }
+
+    // 5. Clean browser-style VM sandbox smoke test for public/validators.standalone.js
+    const browserSource = fs.readFileSync(PUBLIC_OUTPUT_PATH, "utf8");
+    const browserWindow = {};
+    const sandbox = { window: browserWindow };
+    const context = vm.createContext(sandbox);
+
+    const hasNoNodeGlobals = vm.runInContext(
+      'typeof require === "undefined" && typeof module === "undefined" && typeof exports === "undefined"',
+      context
+    );
+    if (!hasNoNodeGlobals) {
+      throw new Error("Browser smoke test sandbox unexpectedly exposed Node module globals");
+    }
+
+    vm.runInContext(browserSource, context, { filename: "public/validators.standalone.js" });
+
+    const globalValidators = vm.runInContext("globalThis.Validators", context);
+    const windowValidators = browserWindow.Validators;
+    if (!windowValidators || !globalValidators || windowValidators !== globalValidators) {
+      throw new Error("Browser smoke test failed: window.Validators and globalThis.Validators must match");
+    }
+
+    const expectedBrowserExports = [
+      "validateViewerState",
+      "validateViewerTransition",
+      "validateSummary",
+      "canonicalizeJson",
+      "computeViewerStateHash"
+    ];
+    for (const exportName of expectedBrowserExports) {
+      if (typeof windowValidators[exportName] !== "function") {
+        throw new Error(`Browser smoke test failed: missing function export ${exportName}`);
+      }
+    }
+
+    const actualBrowserKeys = Object.keys(windowValidators).sort();
+    const expectedSortedKeys = expectedBrowserExports.slice().sort();
+    if (JSON.stringify(actualBrowserKeys) !== JSON.stringify(expectedSortedKeys)) {
+      throw new Error(
+        `Browser smoke test failed: unexpected exports ${JSON.stringify(actualBrowserKeys)} (expected ${JSON.stringify(expectedSortedKeys)})`
+      );
+    }
+
+    if ("BUNDLE_SCHEMA" in windowValidators || windowValidators.BUNDLE_SCHEMA !== undefined) {
+      throw new Error("Browser smoke test failed: BUNDLE_SCHEMA must not be exposed in browser bundle");
+    }
+
+    const forbiddenServerExports = [
+      "validateJournalRecord",
+      "validateActionRecord",
+      "validateSSEEvent",
+      "validateManifest",
+      "validateMcpCallResult",
+      "validateActionMessage",
+      "validateSanitizedStatus",
+      "validateFinalResponse",
+      "validateErrorPayload",
+      "validateRunGroupManifest",
+      "validateRunGroupResult"
+    ];
+    for (const forbiddenName of forbiddenServerExports) {
+      if (forbiddenName in windowValidators) {
+        throw new Error(`Browser smoke test failed: server-only export ${forbiddenName} leaked into browser bundle`);
+      }
+    }
+
+    // Positive & negative summary_v1 checks (with & without novelty)
+    if (!windowValidators.validateSummary(validSummaryWithoutNovelty)) {
+      throw new Error("Browser smoke test failed: valid summary without novelty rejected");
+    }
+    if (!windowValidators.validateSummary(validSummaryWithNovelty)) {
+      throw new Error("Browser smoke test failed: valid summary with novelty rejected");
+    }
+    if (!windowValidators.validateSummary({ ...validSummaryWithoutNovelty, novelty: 0 })) {
+      throw new Error("Browser smoke test failed: valid summary with novelty=0 rejected");
+    }
+    if (!windowValidators.validateSummary({ ...validSummaryWithoutNovelty, novelty: 100 })) {
+      throw new Error("Browser smoke test failed: valid summary with novelty=100 rejected");
+    }
+    if (windowValidators.validateSummary({ ...validSummaryWithoutNovelty, novelty: 101 })) {
+      throw new Error("Browser smoke test failed: summary with novelty > 100 was accepted");
+    }
+    if (windowValidators.validateSummary({ ...validSummaryWithoutNovelty, novelty: -1 })) {
+      throw new Error("Browser smoke test failed: summary with novelty < 0 was accepted");
+    }
+    if (windowValidators.validateSummary({ ...validSummaryWithoutNovelty, novelty: 42.5 })) {
+      throw new Error("Browser smoke test failed: summary with non-integer novelty was accepted");
+    }
+    if (windowValidators.validateSummary({ summary_schema_version: 1, run_id: "ext-invalid" })) {
+      throw new Error("Browser smoke test failed: malformed summary was accepted");
+    }
+
+    // Positive & negative viewer_state checks
+    if (!windowValidators.validateViewerState(viewerState)) {
+      throw new Error("Browser smoke test failed: valid viewer_state rejected");
+    }
+    if (windowValidators.validateViewerState({ v: 2, current_room: 12345 })) {
+      throw new Error("Browser smoke test failed: invalid viewer_state was accepted");
+    }
+
+    // Positive & negative viewer_transition checks
+    const validTransition = {
+      v: 1,
+      type: "move",
+      duration_ms: 120,
+      room: "level_HxI",
+      actor_deltas: [],
+      gem_deltas: [],
+      terrain_deltas: [],
+      camera_delta: null,
+      world_transition: null,
+      keyframes: [
+        { time_ratio: 0, viewer_state: viewerState, viewer_state_hash: hash },
+        { time_ratio: 1, viewer_state: viewerState, viewer_state_hash: hash }
+      ]
+    };
+    if (!windowValidators.validateViewerTransition(validTransition)) {
+      throw new Error(
+        "Browser smoke test failed: valid viewer_transition rejected: " +
+          JSON.stringify(windowValidators.validateViewerTransition.errors)
+      );
+    }
+    if (windowValidators.validateViewerTransition({ v: 1, type: "invalid_type", duration_ms: -5 })) {
+      throw new Error("Browser smoke test failed: invalid viewer_transition was accepted");
+    }
+
+    // Helpers must execute cleanly in browser VM without require()
+    const canonical = windowValidators.canonicalizeJson({ b: 2, a: 1 });
+    if (canonical !== '{"a":1,"b":2}') {
+      throw new Error("Browser smoke test failed: unexpected canonicalizeJson output: " + canonical);
+    }
+    const browserHash = windowValidators.computeViewerStateHash(viewerState);
+    if (browserHash !== "") {
+      throw new Error("Browser smoke test failed: expected empty hash without Node crypto, got: " + browserHash);
     }
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });

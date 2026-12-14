@@ -32,7 +32,16 @@ const {
 } = require("../shared/maze-observation-contract");
 
 const ROOT_DIR = path.resolve(__dirname, "..");
+const GAMES_DIR = path.join(ROOT_DIR, "games");
 const DEFAULT_TERMINAL_REPLAY_ROOT = path.join(ROOT_DIR, "outputs", "maze-terminal");
+const MAZE_ENGINE_SCRIPT_RELATIVE_PATH = "public/maze-engine.js";
+const MAZE_SOLVER_SCRIPT_RELATIVE_PATH = "public/maze-solver.js";
+const WORLD_METADATA_REVISION_CACHE_LIMIT = 64;
+const WORLD_METADATA_DISK_CACHE_LIMIT = 32;
+const cachedBrowserScriptGlobals = new Map();
+const worldMetadataByRevisionCache = new Map();
+const worldMetadataByBundleCache = new WeakMap();
+const worldMetadataByDiskGameCache = new Map();
 
 const GAME_WON_GEM_COUNT = 100;
 
@@ -405,10 +414,32 @@ function loadBrowserScript(relativePath) {
   });
 }
 
-function loadMazeEngine() {
+function scriptFileSignature(absolutePath) {
+  const stats = fs.statSync(absolutePath);
+  return `${stats.mtimeMs}:${stats.size}`;
+}
+
+function loadCachedBrowserGlobal(relativePath, globalKey) {
   global.window = global.window || {};
-  loadBrowserScript("public/maze-engine.js");
-  return global.window.MazeEngine;
+  const absolutePath = path.join(ROOT_DIR, relativePath);
+  const signature = scriptFileSignature(absolutePath);
+  const cached = cachedBrowserScriptGlobals.get(relativePath);
+
+  if (cached && cached.signature === signature && cached.value) {
+    if (global.window[globalKey] !== cached.value) {
+      global.window[globalKey] = cached.value;
+    }
+    return cached.value;
+  }
+
+  loadBrowserScript(relativePath);
+  const value = global.window[globalKey];
+  cachedBrowserScriptGlobals.set(relativePath, { signature, value });
+  return value;
+}
+
+function loadMazeEngine() {
+  return loadCachedBrowserGlobal(MAZE_ENGINE_SCRIPT_RELATIVE_PATH, "MazeEngine");
 }
 
 function loadMazeSolver() {
@@ -416,8 +447,7 @@ function loadMazeSolver() {
   if (!global.window.MazeEngine) {
     loadMazeEngine();
   }
-  loadBrowserScript("public/maze-solver.js");
-  return global.window.MazeSolver;
+  return loadCachedBrowserGlobal(MAZE_SOLVER_SCRIPT_RELATIVE_PATH, "MazeSolver");
 }
 
 function resolveBundledPlayData(options) {
@@ -635,45 +665,154 @@ function createRunStats(levelId, options = {}) {
   };
 }
 
+function setBoundedMapEntry(cache, key, value, limit) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= limit) {
+    const oldestKey = cache.keys().next().value;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
+function appendStatFingerprint(parts, targetPath) {
+  try {
+    const stats = fs.statSync(targetPath);
+    parts.push(`${stats.mtimeMs}:${stats.size}:${stats.ctimeMs}`);
+  } catch (_error) {
+    parts.push("missing");
+  }
+}
+
+function buildDiskWorldMetadataFingerprint(game) {
+  const gameId = String(game?.id || "");
+  const gameDir = path.join(GAMES_DIR, gameId);
+  const levelsDir = path.join(gameDir, "levels");
+  const parts = [gameId];
+
+  // 跟踪解析与世界映射配置文件状态
+  appendStatFingerprint(parts, path.join(gameDir, "level_parsing.json"));
+  appendStatFingerprint(parts, path.join(gameDir, "world_map.json"));
+  appendStatFingerprint(parts, path.join(gameDir, "world_parsing.json"));
+
+  // 逐房间跟踪真实文件状态，避免仅看父目录 mtimeMs 漏检原地修改
+  for (const candidateLevel of game?.levels || []) {
+    const levelId = String(candidateLevel?.id || "");
+    const fileName = typeof candidateLevel?.fileName === "string" ? candidateLevel.fileName : "";
+    parts.push(`${levelId}:${fileName}`);
+    if (fileName) {
+      appendStatFingerprint(parts, path.join(levelsDir, fileName));
+    } else {
+      parts.push("nofile");
+    }
+  }
+
+  return parts.join("|");
+}
+
+function computeWorldObservationMetadata(game, options) {
+  const worldIdentities = {
+    cloneIdentities: new Set(),
+    weightlessIdentities: new Set()
+  };
+  const worldJsonNames = new Set(JSON_OBJECT_NAME_UNIVERSE);
+
+  // 单遍遍历所有房间，同时收集动态身份集与语义对象名
+  for (const candidateLevel of game.levels || []) {
+    let levelState;
+    try {
+      levelState = resolveLevelState(game, candidateLevel, options);
+    } catch (_error) {
+      // A malformed unrelated room should not prevent the selected room from opening.
+      continue;
+    }
+    try {
+      mergeDynamicIdentitySets(worldIdentities, dynamicIdentitySetsForPlayData(levelState));
+    } catch (_error) {
+      // Keep single-room fault tolerance identical to the original reduction.
+    }
+    try {
+      semanticNamesForPlayData(levelState).forEach((name) => {
+        worldJsonNames.add(name);
+      });
+    } catch (_error) {
+      // A malformed unrelated room should not prevent the selected room from opening.
+    }
+  }
+
+  return Object.freeze({
+    cloneIdentities: Object.freeze(Array.from(worldIdentities.cloneIdentities)),
+    weightlessIdentities: Object.freeze(Array.from(worldIdentities.weightlessIdentities)),
+    worldJsonNames: Object.freeze(Array.from(worldJsonNames))
+  });
+}
+
+function materializeWorldObservationMetadata(cached) {
+  return {
+    worldIdentities: {
+      cloneIdentities: new Set(cached.cloneIdentities),
+      weightlessIdentities: new Set(cached.weightlessIdentities)
+    },
+    worldJsonNames: cached.worldJsonNames.slice()
+  };
+}
+
+function resolveWorldObservationMetadata(game, options) {
+  const bundle = options?.worldBundle;
+  if (bundle && typeof bundle === "object") {
+    const revision = bundle.worldRevision;
+    if (typeof revision === "string" && revision.length > 0) {
+      let cached = worldMetadataByRevisionCache.get(revision);
+      if (!cached) {
+        cached = computeWorldObservationMetadata(game, options);
+      }
+      setBoundedMapEntry(worldMetadataByRevisionCache, revision, cached, WORLD_METADATA_REVISION_CACHE_LIMIT);
+      return materializeWorldObservationMetadata(cached);
+    }
+
+    let cached = worldMetadataByBundleCache.get(bundle);
+    if (!cached) {
+      cached = computeWorldObservationMetadata(game, options);
+      worldMetadataByBundleCache.set(bundle, cached);
+    }
+    return materializeWorldObservationMetadata(cached);
+  }
+
+  const gameKey = String(game?.id || "");
+  const fingerprint = buildDiskWorldMetadataFingerprint(game);
+  const existing = worldMetadataByDiskGameCache.get(gameKey);
+  if (existing && existing.fingerprint === fingerprint) {
+    setBoundedMapEntry(worldMetadataByDiskGameCache, gameKey, existing, WORLD_METADATA_DISK_CACHE_LIMIT);
+    return materializeWorldObservationMetadata(existing.metadata);
+  }
+
+  const metadata = computeWorldObservationMetadata(game, options);
+  setBoundedMapEntry(
+    worldMetadataByDiskGameCache,
+    gameKey,
+    { fingerprint, metadata },
+    WORLD_METADATA_DISK_CACHE_LIMIT
+  );
+  return materializeWorldObservationMetadata(metadata);
+}
+
 function createTerminalContext(mazeEngine, options) {
   const normalizedOptions = {
     ...options,
     gameWonGemCount: normalizeGameWonGemCount(options.gameWonGemCount)
   };
   const { game, level, playData } = resolvePlayData(normalizedOptions);
-  const worldIdentities = (game.levels || []).reduce(
-    (identities, candidateLevel) => {
-      try {
-        return mergeDynamicIdentitySets(
-          identities,
-          dynamicIdentitySetsForPlayData(resolveLevelState(game, candidateLevel, normalizedOptions))
-        );
-      } catch (_error) {
-        return identities;
-      }
-    },
-    { cloneIdentities: new Set(), weightlessIdentities: new Set() }
-  );
+  const { worldIdentities, worldJsonNames } = resolveWorldObservationMetadata(game, normalizedOptions);
   Object.defineProperty(normalizedOptions, "observationGlyphCatalog", {
     configurable: true,
     enumerable: false,
     value: createPlayDataGlyphCatalog(playData, worldIdentities),
     writable: false
   });
-  const worldJsonNames = new Set(JSON_OBJECT_NAME_UNIVERSE);
-  (game.levels || []).forEach((candidateLevel) => {
-    try {
-      semanticNamesForPlayData(resolveLevelState(game, candidateLevel, normalizedOptions)).forEach((name) => {
-        worldJsonNames.add(name);
-      });
-    } catch (_error) {
-      // A malformed unrelated room should not prevent the selected room from opening.
-    }
-  });
   Object.defineProperty(normalizedOptions, "observationJsonNames", {
     configurable: true,
     enumerable: false,
-    value: Array.from(worldJsonNames),
+    value: worldJsonNames,
     writable: false
   });
   const room = buildRuntimeRoom(mazeEngine, playData);
