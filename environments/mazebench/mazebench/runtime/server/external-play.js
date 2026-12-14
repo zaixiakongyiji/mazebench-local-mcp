@@ -872,6 +872,7 @@ class ExternalPlayService {
     if (run) {
       await run.sessionMutex.withLock(async () => {
         run._deleted = true;
+        run.currentLease = null;
         run.cleanup();
         for (const subscriber of run.subscribers) {
           try {
@@ -1045,6 +1046,23 @@ class ExternalPlayService {
     return await this.claimRun(controllerInfo, args, operationId, abortSignal);
   }
 
+  _isActiveApprovedResumeRequest(req, now = Date.now()) {
+    if (!req || req.status !== "approved" || !req.approvedLease) return false;
+    const run = this.getRun(req.runId);
+    const lease = run?.currentLease;
+    return Boolean(
+      run &&
+      !run._deleted &&
+      !run.disposed &&
+      !TERMINAL_STATUSES.has(run.status) &&
+      lease &&
+      lease.expiresAt > now &&
+      lease.controllerId === req.controllerId &&
+      lease.leaseId === req.approvedLease.lease_id &&
+      lease.leaseEpoch === req.approvedLease.lease_epoch
+    );
+  }
+
   _cleanExpiredResumeRequests() {
     const now = Date.now();
     for (const [id, req] of this.resumeRequests.entries()) {
@@ -1053,6 +1071,7 @@ class ExternalPlayService {
         req.finishedAt = now;
       }
       if (req.status !== "pending") {
+        if (this._isActiveApprovedResumeRequest(req, now)) continue;
         const run = this.getRun(req.runId);
         const canEvict = req.status === "approved"
           ? ((!run || TERMINAL_STATUSES.has(run.status)) && now - (req.finishedAt || req.expiresAt) > RESUME_REQUEST_RETENTION_MS)
@@ -1066,9 +1085,22 @@ class ExternalPlayService {
       }
     }
     if (this.resumeRequests.size > MAX_RESUME_REQUESTS) {
+      // 第一轮优先淘汰非 pending 且非 approved 的终结态记录（expired/rejected/superseded）
       for (const [id, req] of this.resumeRequests.entries()) {
         if (this.resumeRequests.size <= MAX_RESUME_REQUESTS) break;
-        if (req.status !== "pending") {
+        if (req.status !== "pending" && req.status !== "approved") {
+          this.resumeRequests.delete(id);
+          if (this.controllerResumeIndex.get(req.controllerId) === id) {
+            this.controllerResumeIndex.delete(req.controllerId);
+          }
+        }
+      }
+    }
+    if (this.resumeRequests.size > MAX_RESUME_REQUESTS) {
+      // 第二轮仅淘汰已失效的 approved 记录，绝不淘汰有效活动租约对应的 approved 记录
+      for (const [id, req] of this.resumeRequests.entries()) {
+        if (this.resumeRequests.size <= MAX_RESUME_REQUESTS) break;
+        if (req.status === "approved" && !this._isActiveApprovedResumeRequest(req, now)) {
           this.resumeRequests.delete(id);
           if (this.controllerResumeIndex.get(req.controllerId) === id) {
             this.controllerResumeIndex.delete(req.controllerId);
@@ -1271,6 +1303,9 @@ class ExternalPlayService {
 
     // 与认领共用绑定锁，锁顺序始终为 admission -> session。
     return await this.admissionMutex.withLock(() => run.sessionMutex.withLock(async () => {
+      if (run._deleted || !this.resumeRequests.has(requestId)) {
+        throw { status: 404, code: "NOT_FOUND", message: `Resume request or run no longer exists: ${requestId}` };
+      }
       if (req.status !== "pending") {
         throw { status: 409, code: "CONFLICT", message: `Resume request is ${req.status}` };
       }
@@ -1861,6 +1896,10 @@ class RunInstance {
         resolve: () => {
           if (timer) clearTimeout(timer);
           resolve(true);
+        },
+        cancel: () => {
+          if (timer) clearTimeout(timer);
+          resolve(false);
         }
       };
       this.watermarkWaiters.push(waiter);
@@ -2198,8 +2237,18 @@ class RunInstance {
 
   // MCP & Action Protocol Implementation
 
+  _assertAvailableForSession(actionName) {
+    if (this._deleted) {
+      throw { status: 404, code: "NOT_FOUND", message: `Run ${this.runId} has been deleted` };
+    }
+    if (this.disposed) {
+      throw { status: 409, code: "CONFLICT", message: `Run ${this.runId} is disposed, cannot ${actionName}` };
+    }
+  }
+
   async start(controllerInfo, operationId = null, abortSignal = null, startOptions = {}) {
     return await this.sessionMutex.withLock(async () => {
+      this._assertAvailableForSession("start");
       if (abortSignal?.aborted) {
         throw { status: 499, code: "REQUEST_CANCELLED", message: "Request cancelled before WAL commit" };
       }
@@ -2302,6 +2351,9 @@ class RunInstance {
   }
 
   async _attachApprovedLeaseLocked(controllerInfo, requestId, forced = false, operationId = null) {
+    if (this._deleted) {
+      throw { status: 404, code: "NOT_FOUND", message: `Run ${this.runId} has been deleted` };
+    }
     if (this.disposed || TERMINAL_STATUSES.has(this.status)) {
       throw { status: 409, code: "CONFLICT", message: `Run ${this.runId} is ${this.status}, cannot resume` };
     }
@@ -2390,6 +2442,7 @@ class RunInstance {
     }
 
   async startOrAttach(controllerInfo, operationId = null, abortSignal = null, startOptions = {}) {
+    this._assertAvailableForSession("start or attach");
     if (operationId && this.operationIndex.has(operationId)) {
       const cached = this.operationIndex.get(operationId);
       if (cached.start_response) {
@@ -2400,6 +2453,7 @@ class RunInstance {
       return await this.start(controllerInfo, operationId, abortSignal, startOptions);
     }
     return await this.sessionMutex.withLock(async () => {
+      this._assertAvailableForSession("start or attach");
       if (this.status === "active" && this.currentLease?.controllerId === controllerInfo.controllerId) {
         const currentObs = this.gameSession ? sanitizeObservationForMcp(getBridge().sessionSnapshot(this.gameSession)) : {};
         return {
@@ -2420,6 +2474,7 @@ class RunInstance {
 
   async heartbeat(controllerInfo, leaseId, leaseEpoch) {
     return await this.sessionMutex.withLock(async () => {
+      this._assertAvailableForSession("heartbeat");
       if (this.status !== "active") {
         throw { status: 409, code: "CONFLICT", message: `Run is ${this.status}, cannot heartbeat` };
       }
@@ -2449,6 +2504,7 @@ class RunInstance {
 
   async detach(controllerInfo, leaseId, leaseEpoch) {
     return await this.sessionMutex.withLock(async () => {
+      this._assertAvailableForSession("detach");
       if (
         this.currentLease &&
         this.currentLease.controllerId === controllerInfo.controllerId &&
@@ -2482,6 +2538,7 @@ class RunInstance {
     // Two-phase lock-free observe protocol
     let currentJ = 0;
     await this.sessionMutex.withLock(async () => {
+      this._assertAvailableForSession("observe");
       if (this.status !== "active" && this.status !== "finalizing") {
         throw { status: 409, code: "CONFLICT", message: `Run is ${this.status}, cannot observe` };
       }
@@ -2499,10 +2556,12 @@ class RunInstance {
 
     const caughtUp = await this.waitForWatermark(currentJ);
     if (!caughtUp) {
+      this._assertAvailableForSession("observe");
       throw { status: 503, code: "PROJECTION_LAG", message: "Projection lag: state not caught up to current journal watermark" };
     }
 
     return await this.projectionMutex.withLock(async () => {
+      this._assertAvailableForSession("observe");
       const snap = this.gameSession ? getBridge().sessionSnapshot(this.gameSession) : {};
       return {
         run_id: this.runId,
@@ -2520,6 +2579,7 @@ class RunInstance {
 
   async executeAction(controllerInfo, leaseId, leaseEpoch, tool, args = {}, operationId = null, abortSignal = null) {
     return await this.sessionMutex.withLock(async () => {
+      this._assertAvailableForSession("execute actions");
       if (abortSignal?.aborted) {
         throw { status: 499, code: "REQUEST_CANCELLED", message: "Request cancelled before WAL commit" };
       }
@@ -2784,6 +2844,7 @@ class RunInstance {
 
   async cancelRun() {
     return await this.sessionMutex.withLock(async () => {
+      this._assertAvailableForSession("cancel");
       if (["won", "action_limit", "timed_out", "cancelled", "failed"].includes(this.status)) {
         return this.finalResponse || { run_id: this.runId, outcome: this.status, ended: true };
       }
@@ -2982,6 +3043,14 @@ class RunInstance {
       this.deadlineTimer = null;
     }
     this.deadlineMonotonicMs = null;
+    if (this.watermarkWaiters.length > 0) {
+      const waiters = this.watermarkWaiters;
+      this.watermarkWaiters = [];
+      for (const waiter of waiters) {
+        if (typeof waiter.cancel === "function") waiter.cancel();
+        else if (typeof waiter.resolve === "function") waiter.resolve();
+      }
+    }
   }
 }
 

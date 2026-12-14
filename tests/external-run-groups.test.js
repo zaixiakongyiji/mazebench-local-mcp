@@ -496,6 +496,51 @@ async function runTests() {
       for (const dir of run9Dirs) {
         assert.equal(fs.existsSync(dir), false, "子 run 目录不得因后台 finalize 竞态复活");
       }
+
+      // 3. 验证 deleteGroup 先于队列中的 cancelRun/executeAction/heartbeat/observe/detach 拿到锁时，全部返回 404 且不复活定时器或目录
+      const group9Rev = await test9Service.createGroup({ mode: "concurrent", count: 2, maxActions: 5 });
+      const c9Rev = await createController(test9Service, "test9-rev");
+      const cl9Rev = await test9Service.claimRun(c9Rev, { model_name: "m9rev" }, "op-9rev");
+      const run9Rev = test9Service.getRun(cl9Rev.run_id);
+      const run9RevDir = run9Rev.runDir;
+
+      let releaseHold;
+      const holdPromise = new Promise((resolveHoldReady) => {
+        run9Rev.sessionMutex.withLock(async () => {
+          resolveHoldReady();
+          await new Promise((r) => { releaseHold = r; });
+        });
+      });
+      await holdPromise;
+      const delRevPromise = test9Service.deleteGroup(group9Rev.group_id);
+      // 等待 deleteGroup 拿到 admissionMutex 并排到 run9Rev.sessionMutex 队首
+      await new Promise((r) => setTimeout(r, 10));
+      const queuedOps = [
+        run9Rev.executeAction(c9Rev, cl9Rev.lease_id, cl9Rev.lease_epoch, "rotate_camera_left", {}, "op-rev-act").catch((e) => e),
+        run9Rev.heartbeat(c9Rev, cl9Rev.lease_id, cl9Rev.lease_epoch).catch((e) => e),
+        run9Rev.cancelRun().catch((e) => e),
+        run9Rev.observe(c9Rev).catch((e) => e),
+        run9Rev.detach(c9Rev, cl9Rev.lease_id, cl9Rev.lease_epoch).catch((e) => e)
+      ];
+      releaseHold();
+      const [delRevRes, actRevErr, hbRevErr, cancelRevErr, obsRevErr, detachRevErr] = await Promise.all([
+        delRevPromise,
+        ...queuedOps
+      ]);
+      assert.deepEqual(delRevRes, { deleted: true, group_id: group9Rev.group_id });
+      for (const [label, err] of [
+        ["executeAction", actRevErr],
+        ["heartbeat", hbRevErr],
+        ["cancelRun", cancelRevErr],
+        ["observe", obsRevErr],
+        ["detach", detachRevErr]
+      ]) {
+        assert.equal(err?.status, 404, `${label} 在 deleteGroup 抢先拿锁后必须返回 404 而非 500/ENOENT`);
+        assert.equal(err?.code, "NOT_FOUND", `${label} 必须返回 NOT_FOUND`);
+      }
+      assert.equal(run9Rev.currentLease, null, "删除后必须清空 currentLease");
+      assert.equal(run9Rev.leaseTimer, null, "删除后 heartbeat 不得复活 leaseTimer");
+      assert.equal(fs.existsSync(run9RevDir), false, "排队操作不得重建已删目录");
     } finally {
       test9Service.shutdown();
       fs.rmSync(test9DataHome, { recursive: true, force: true });

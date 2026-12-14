@@ -1908,6 +1908,69 @@ async function runTests() {
           fs.rmSync(delRoot, { recursive: true, force: true });
         }
       }
+
+      console.log("  [Test 40] _cleanExpiredResumeRequests preserves active approved leases under MAX_RESUME_REQUESTS pressure");
+      {
+        const capHome = fs.mkdtempSync(path.join(os.tmpdir(), "mazebench-resume-cap-"));
+        const capSvc = new ExternalPlayService({ dataHome: capHome, port: 4410, defaultMaxActions: 10 });
+        await capSvc.initialize();
+        try {
+          // 路径 A：500 条 pending 记录存在时，第 501 条刚获批的 approved 记录不得在 getResumeRequestStatus 时被容量上限淘汰
+          const runA = await capSvc.createRun({ maxActions: 10 });
+          const ownerA = await createLocalController(capSvc, "cap-owner-a");
+          await capSvc.claimRun(ownerA, { model_name: "cap-model-a" }, "op-cap-a");
+          const futureExp = Date.now() + 10 * 60 * 1000;
+          for (let i = 0; i < 500; i++) {
+            capSvc.resumeRequests.set(`synthetic-pending-${i}`, {
+              id: `synthetic-pending-${i}`,
+              runId: runA.runId,
+              controllerId: `synthetic-ctrl-${i}`,
+              status: "pending",
+              createdAt: new Date().toISOString(),
+              expiresAt: futureExp,
+              approvedLease: null
+            });
+          }
+          const applicantA = await createLocalController(capSvc, "cap-applicant-a");
+          const pendingA = await capSvc.createResumeRequest(applicantA, runA.runId);
+          await capSvc.approveResumeRequest(pendingA.request_id, { force: true });
+          const statusA = await capSvc.getResumeRequestStatus(applicantA, pendingA.request_id);
+          assert.equal(statusA.status, "approved", "500 条 pending 压力下刚获批的申请不得被误删为 404");
+          assert.equal(statusA.run_id, runA.runId);
+          assert.ok(statusA.lease_id);
+
+          // 路径 B：位于 Map 头部的活跃 approved 申请在后续涌入 505 条 rejected/expired 记录时仍被保留并可复用
+          capSvc.resumeRequests.clear();
+          capSvc.controllerResumeIndex.clear();
+          const runB = await capSvc.createRun({ maxActions: 10 });
+          const ownerB = await createLocalController(capSvc, "cap-owner-b");
+          await capSvc.claimRun(ownerB, { model_name: "cap-model-b" }, "op-cap-b");
+          const applicantB = await createLocalController(capSvc, "cap-applicant-b");
+          const pendingB = await capSvc.createResumeRequest(applicantB, runB.runId);
+          await capSvc.approveResumeRequest(pendingB.request_id, { force: true });
+          const nowTs = Date.now();
+          for (let i = 0; i < 505; i++) {
+            capSvc.resumeRequests.set(`synthetic-rejected-${i}`, {
+              id: `synthetic-rejected-${i}`,
+              runId: runB.runId,
+              controllerId: `synthetic-rej-ctrl-${i}`,
+              status: i % 2 === 0 ? "rejected" : "expired",
+              createdAt: new Date(nowTs).toISOString(),
+              expiresAt: nowTs + 60000,
+              finishedAt: nowTs,
+              approvedLease: null
+            });
+          }
+          capSvc._cleanExpiredResumeRequests();
+          assert.ok(capSvc.resumeRequests.has(pendingB.request_id), "活跃租约对应的 approved 记录必须豁免容量淘汰");
+          assert.ok(capSvc.resumeRequests.size <= 500, "非活跃终结记录必须被淘汰以控制容量上限");
+          const reusedB = await capSvc.getResumeRequestStatus(applicantB, pendingB.request_id);
+          assert.equal(reusedB.status, "approved", "活跃 approved 申请在容量淘汰后仍可正常复用");
+        } finally {
+          capSvc.shutdown();
+          fs.rmSync(capHome, { recursive: true, force: true });
+        }
+      }
     } finally {
       await new Promise((r) => setTimeout(r, 60));
       test23Service.shutdown();

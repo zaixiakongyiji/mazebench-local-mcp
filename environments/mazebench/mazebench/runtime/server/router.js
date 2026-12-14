@@ -554,8 +554,12 @@ function createRequestRouter({
             response.end();
             return;
           }
-          const res = await run.cancelRun();
-          sendJson(response, 200, res);
+          try {
+            const res = await run.cancelRun();
+            sendJson(response, 200, res);
+          } catch (err) {
+            sendJson(response, err.status || 500, { error: err.message, code: err.code || "INTERNAL_ERROR" });
+          }
           return;
         }
 
@@ -702,8 +706,9 @@ function createRequestRouter({
             }
           }
 
-          // 过大的追赶改走最新快照，避免一个慢观众阻塞游戏与心跳。
-          if (run.lastEventId - afterEventId > 500) {
+          // 过大的追赶或终态已释放事件历史时改走最新快照，避免慢观众阻塞或空 200 断流死循环。
+          const eventHistoryEvicted = afterEventId < run.lastEventId && run.eventRecords.length < run.lastEventId;
+          if (run.lastEventId - afterEventId > 500 || eventHistoryEvicted) {
             sendJson(response, 410, { code: "CURSOR_EXPIRED", latest_event_id: run.lastEventId });
             return;
           }

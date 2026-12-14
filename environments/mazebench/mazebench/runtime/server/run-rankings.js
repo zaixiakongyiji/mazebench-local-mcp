@@ -9,12 +9,18 @@ const {
 const MAX_NOVELTY_CACHE_SIZE = 500;
 const noveltyCache = new Map();
 
+function normalizePathForCompare(targetPath) {
+  const resolved = path.resolve(targetPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 function invalidateNoveltyCache(runDir) {
   if (!runDir || typeof runDir !== "string") return;
-  const resolvedDir = path.resolve(runDir);
+  const resolvedDir = normalizePathForCompare(runDir);
   const prefix = resolvedDir.endsWith(path.sep) ? resolvedDir : `${resolvedDir}${path.sep}`;
   for (const key of noveltyCache.keys()) {
-    if (key === resolvedDir || key.startsWith(prefix)) {
+    const normalizedKey = normalizePathForCompare(key);
+    if (normalizedKey === resolvedDir || normalizedKey.startsWith(prefix)) {
       noveltyCache.delete(key);
     }
   }

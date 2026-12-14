@@ -281,6 +281,13 @@ async function run() {
       assert.equal(actionsData.actions.length, 10);
       assert.equal(actionsData.actions[0].seq, 49991);
       assert.equal(forbiddenReads, 0, "终态 /actions 分页同样不整文件读盘");
+
+      // 终态释放 eventRecords 后，即使 after_event_id 距 latest <= 500，也必须返回 410 CURSOR_EXPIRED 促使观战页走快照恢复，绝不能返回空 200 流
+      const evictedStreamRes = await fetch(`${base}/api/external-play/runs/${run.runId}/events?after_event_id=49999`, { headers: viewerHeaders });
+      assert.equal(evictedStreamRes.status, 410, "终态释放 eventRecords 后缺口追赶必须返回 410 CURSOR_EXPIRED");
+      const evictedPayload = await evictedStreamRes.json();
+      assert.equal(evictedPayload.code, "CURSOR_EXPIRED");
+      assert.equal(evictedPayload.latest_event_id, run.lastEventId);
     } finally { fs.readFileSync = originalRead; }
     console.log("Long-run transport, authorization and 50,000-action pagination tests PASSED");
   } finally {
