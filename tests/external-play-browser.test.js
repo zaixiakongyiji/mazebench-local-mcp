@@ -373,6 +373,10 @@ async function runBrowserTest() {
     assert.equal(blobNegativeResults.invalidViewerStateRejected, true, "Malformed viewer_state must be rejected by validator");
     assert.equal(blobNegativeResults.invalidSummaryRejected, true, "Malformed summary must be rejected by validator");
 
+    // 释放前面步骤已验证完成的 WebGL 页面，避免无头 Chromium 并发 WebGL 上下文堆积导致后续页面导航超时
+    await terminalPage.close();
+    await page.close();
+
     // 9. Test Resume Request approval & forced takeover confirmation dialog
     console.log("  [Step 9] Testing resume request approval UI and confirm dialog...");
     const run9 = await externalPlay.createRun();
@@ -407,6 +411,7 @@ async function runBrowserTest() {
     const reqStatus = await externalPlay.getResumeRequestStatus(newCtrl, resumeReq9.request_id);
     assert.equal(reqStatus.status, "approved");
     assert.equal(reqStatus.lease_epoch, 2);
+    await landingPage.close();
 
     // 5 万步回放只请求一个窗口，并按历史增量标记宝石。
     const longPage = await context.newPage();
@@ -586,7 +591,7 @@ async function runBrowserTest() {
     let piStopCaptured = null;
     let piRunnerStatus = "running";
 
-    await tokenSpecPage.route("**/api/external-play/pi/runners*", async (route) => {
+    await tokenSpecPage.route("**/api/external-play/pi/runners**", async (route) => {
       const req = route.request();
       const u = new URL(req.url());
       if (req.method() === "POST" && u.pathname.endsWith("/stop")) {
@@ -729,6 +734,7 @@ async function runBrowserTest() {
     await tokenSpecPage.goto(`http://127.0.0.1:${port}/external-play/${encodeURIComponent(run9.runId)}`, { waitUntil: "domcontentloaded" });
     await tokenSpecPage.waitForFunction(
       () => document.getElementById("spectator-token-val")?.textContent.includes("195M"),
+      null,
       { timeout: 5000 }
     );
     const liveTokenHudText = await tokenSpecPage.$eval("#spectator-token-val", (el) => el.textContent);
@@ -742,6 +748,7 @@ async function runBrowserTest() {
     await tokenSpecPage.click("#spectator-pi-stop-btn");
     await tokenSpecPage.waitForFunction(
       () => document.getElementById("spectator-pi-status-text")?.textContent.includes("stopped"),
+      null,
       { timeout: 5000 }
     );
     assert.ok(piStopCaptured, "点击停止 Pi 按钮应调用停机接口");
@@ -750,7 +757,7 @@ async function runBrowserTest() {
 
     // 放行第 2 次 SSE，验证 token_limit 结算弹窗展示 Token 与费用
     releaseEndedSse();
-    await tokenSpecPage.waitForFunction(() => !document.getElementById("summary-overlay")?.hidden, { timeout: 8000 });
+    await tokenSpecPage.waitForFunction(() => !document.getElementById("summary-overlay")?.hidden, null, { timeout: 8000 });
     assert.equal(secondSseAfterId, "1", "重连 SSE 的 after_event_id 应为 1（首条 token_usage 事件）");
 
     const tokenOutcomeText = await tokenSpecPage.$eval("#summary-outcome", (el) => el.textContent.trim());

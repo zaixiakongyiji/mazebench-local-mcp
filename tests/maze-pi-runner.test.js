@@ -259,9 +259,10 @@ test("AGENTS.md isolation preflight, trimmed auth.json, clean env, CLI parsing, 
       sourcePiAgentDir: fakePiAgentDir
     });
 
-    // workspace 严格为空，agent-dir 在 workspace 之外
+    // workspace 严格为空，agent-dir 在 workspace 之外（兼容 Windows 跨盘符路径）
     assert.deepEqual(fs.readdirSync(paths.workspaceDir), []);
-    assert.equal(path.relative(paths.workspaceDir, paths.agentDir).startsWith(".."), true);
+    const relAgentFromWorkspace = path.relative(paths.workspaceDir, paths.agentDir);
+    assert.equal(relAgentFromWorkspace.startsWith("..") || path.isAbsolute(relAgentFromWorkspace), true);
 
     // mcp.json 仅含 mazebench 且关闭 codemode
     const mcpJson = JSON.parse(fs.readFileSync(path.join(paths.agentDir, "mcp.json"), "utf8"));
@@ -283,9 +284,10 @@ test("AGENTS.md isolation preflight, trimmed auth.json, clean env, CLI parsing, 
     const trimmedModels = JSON.parse(fs.readFileSync(path.join(paths.agentDir, "models.json"), "utf8"));
     assert.deepEqual(Object.keys(trimmedModels.providers), ["google-ai-ultra"]);
 
-    // guard 扩展被复制进隔离目录（不在 repo 内）
+    // guard 扩展被复制进隔离目录（不在 repo 内，兼容 Windows 跨盘符路径）
     assert.ok(fs.existsSync(paths.copiedGuardPath));
-    assert.equal(path.relative(ROOT_DIR, paths.copiedGuardPath).startsWith(".."), true);
+    const relGuardFromRepo = path.relative(ROOT_DIR, paths.copiedGuardPath);
+    assert.equal(relGuardFromRepo.startsWith("..") || path.isAbsolute(relGuardFromRepo), true);
 
     // 清理后 agent-dir 与 auth.json 彻底消失
     cleanupIsolatedEnvironment(paths);
@@ -511,7 +513,8 @@ test("E2E mock HTTP + fake pi RPC: 403 nonce retry, Turn 1 buffer flush, over-bu
     assert.equal(inspected.envHasRepoRoot, false);
     assert.equal(inspected.envHasDataHome, false);
     assert.equal(inspected.envMaxTokens, "2000");
-    assert.equal(path.relative(ROOT_DIR, inspected.cwd).startsWith(".."), true);
+    const relCwdFromRepo = path.relative(ROOT_DIR, inspected.cwd);
+    assert.equal(relCwdFromRepo.startsWith("..") || path.isAbsolute(relCwdFromRepo), true);
     assert.ok(inspected.argv.includes("--mode") && inspected.argv.includes("rpc"));
     assert.ok(inspected.argv.includes("--no-builtin-tools"));
     assert.ok(inspected.argv.includes("--no-extensions"));

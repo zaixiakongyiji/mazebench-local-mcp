@@ -2439,6 +2439,11 @@
         if (!runner) {
           piRunnerElem.hidden = true;
           if (piStopBtn) piStopBtn.hidden = true;
+          // 终态且无关联 Pi runner 时停止轮询，避免残留定时请求
+          if (isEnded && piRunnerPollTimer) {
+            clearInterval(piRunnerPollTimer);
+            piRunnerPollTimer = null;
+          }
           return;
         }
         piRunnerElem.hidden = false;
