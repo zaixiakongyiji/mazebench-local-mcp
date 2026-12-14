@@ -27,7 +27,7 @@ function handleShutdown() {
 async function startServer() {
   if (externalPlay) {
     try {
-      await externalPlay.initialize();
+      await externalPlay.initialize({ writeServerJson: false });
     } catch (err) {
       console.error("Failed to initialize ExternalPlayService:", err.message);
       process.exit(1);
@@ -53,8 +53,7 @@ async function startServer() {
     const url = `http://${browserHostForBind(HOST)}:${currentPort}`;
     console.log(`MazeBench running at ${url}`);
     if (externalPlay) {
-      externalPlay.serverPort = currentPort;
-      externalPlay._writeServerJson();
+      externalPlay.publishListeningPort(currentPort);
     }
     if (process.env.MAZEBENCH_STATE_FILE) {
       try {

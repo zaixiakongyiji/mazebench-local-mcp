@@ -440,6 +440,66 @@ async function runTests() {
       test8Service.shutdown();
       fs.rmSync(test8DataHome, { recursive: true, force: true });
     }
+
+    console.log("  [Test 9] deleteGroup concurrent safety with finalize worker & single-pass describe()");
+    const test9DataHome = fs.mkdtempSync(path.join(os.tmpdir(), "mazebench-test9-"));
+    const test9Service = new ExternalPlayService({ dataHome: test9DataHome, port: 3029, defaultMaxActions: 2 });
+    await test9Service.initialize();
+    try {
+      const group9 = await test9Service.createGroup({ mode: "concurrent", count: 2, maxActions: 2 });
+
+      // 1. 验证 describe() 仅单遍遍历 entryResult()
+      let entryResultCalls = 0;
+      const origEntryResult = test9Service.groupStore.entryResult.bind(test9Service.groupStore);
+      test9Service.groupStore.entryResult = (entry) => {
+        entryResultCalls += 1;
+        return origEntryResult(entry);
+      };
+      try {
+        const described = test9Service.getGroup(group9.group_id);
+        assert.equal(described.entries.length, 2);
+        assert.equal(entryResultCalls, 2, "describe() 必须单遍计算 entryResult，不得二次遍历");
+      } finally {
+        test9Service.groupStore.entryResult = origEntryResult;
+      }
+
+      // 2. 认领两席并触发后台 finalize worker，同时并发执行 deleteGroup()
+      const c9A = await createController(test9Service, "test9-a");
+      const c9B = await createController(test9Service, "test9-b");
+      const cl9A = await test9Service.claimRun(c9A, { model_name: "m9a" }, "op-9a");
+      const cl9B = await test9Service.claimRun(c9B, { model_name: "m9b" }, "op-9b");
+      const run9A = test9Service.getRun(cl9A.run_id);
+      const run9B = test9Service.getRun(cl9B.run_id);
+      const run9Dirs = [run9A.runDir, run9B.runDir];
+      const group9Dir = path.join(test9DataHome, "external-groups", group9.group_id);
+
+      let closedSubA = false;
+      let closedSubB = false;
+      run9A.subscribers.add({ end() { closedSubA = true; } });
+      run9B.subscribers.add({ end() { closedSubB = true; } });
+
+      // 触发异步 finalize worker 后立刻并发删除运行组，验证无写盘竞态与目录复活
+      const [cancelRes, deleteRes] = await Promise.all([
+        run9A.cancelRun(),
+        test9Service.deleteGroup(group9.group_id)
+      ]);
+      assert.ok(cancelRes);
+      assert.deepEqual(deleteRes, { deleted: true, group_id: group9.group_id });
+      assert.equal(run9A._deleted, true);
+      assert.equal(run9B._deleted, true);
+      assert.equal(closedSubA, true, "deleteGroup 必须关闭子 run SSE 订阅");
+      assert.equal(closedSubB, true, "deleteGroup 必须关闭子 run SSE 订阅");
+
+      // 等待后台 setImmediate worker 全部排空，断言无残留文件或目录复活
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(fs.existsSync(group9Dir), false, "组目录不得被后台任务重新创建");
+      for (const dir of run9Dirs) {
+        assert.equal(fs.existsSync(dir), false, "子 run 目录不得因后台 finalize 竞态复活");
+      }
+    } finally {
+      test9Service.shutdown();
+      fs.rmSync(test9DataHome, { recursive: true, force: true });
+    }
   } finally {
     if (service.serviceState !== "SHUTDOWN") service.shutdown();
     fs.rmSync(dataHome, { recursive: true, force: true });

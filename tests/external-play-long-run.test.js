@@ -259,6 +259,28 @@ async function run() {
       assert.match(new TextDecoder().decode(first.value), /"action_seq":50000/);
       controller.abort();
       assert.equal(forbiddenReads, 0);
+
+      // 验证终态且已有 summary.json 时释放 gameSession/worldBundle/operationIndex/eventRecords，但保留 snapshot.visited_levels 与 /actions 分页
+      run.gameSession.visitedLevels.add("level_HxH");
+      run.status = "action_limit";
+      fs.writeFileSync(run.summaryPath, JSON.stringify({ summary_schema_version: 1, outcome: "action_limit" }), "utf8");
+      run._releaseTerminalMemoryIfReady();
+      assert.equal(run.gameSession, null, "终态释放 gameSession");
+      assert.equal(run.worldBundle, undefined, "终态释放 worldBundle");
+      assert.equal(run.operationIndex.size, 0, "终态释放 operationIndex");
+      assert.equal(run.eventRecords.length, 0, "终态释放 eventRecords");
+
+      const snapRes = await fetch(`${base}/api/external-play/runs/${run.runId}/snapshot`, { headers: viewerHeaders });
+      assert.equal(snapRes.status, 200);
+      const snapData = await snapRes.json();
+      assert.deepEqual(snapData.visited_levels, ["level_HxI", "level_HxH"], "终态释放后 snapshot 仍返回缓存的 visited_levels");
+
+      const actionsRes = await fetch(`${base}/api/external-play/runs/${run.runId}/actions?from_seq=49991&limit=10`, { headers: viewerHeaders });
+      assert.equal(actionsRes.status, 200);
+      const actionsData = await actionsRes.json();
+      assert.equal(actionsData.actions.length, 10);
+      assert.equal(actionsData.actions[0].seq, 49991);
+      assert.equal(forbiddenReads, 0, "终态 /actions 分页同样不整文件读盘");
     } finally { fs.readFileSync = originalRead; }
     console.log("Long-run transport, authorization and 50,000-action pagination tests PASSED");
   } finally {

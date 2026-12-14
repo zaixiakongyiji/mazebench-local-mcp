@@ -189,6 +189,100 @@ try {
   assert.equal(activeCard.turns, 3);
   service.deleteRun(activeRunId);
 
+  // 6. V-06: 路径穿越校验、不存在 ext-* 返回 null、终态免读 journal、diagnostics 动态总数与 blob 回退
+  for (const maliciousId of ["ext-../outside", "ext-..\\outside", "ext-a/b", "../outside", "..\\outside", "bad/id"]) {
+    assert.throws(() => service.deleteRun(maliciousId), /Invalid run id/, `deleteRun must reject ${maliciousId}`);
+    assert.throws(() => service.setRunFavorite(maliciousId, true), /Invalid run id|Unknown run/, `setRunFavorite must reject ${maliciousId}`);
+    if (maliciousId.startsWith("ext-")) {
+      assert.equal(service.summarizeRun(maliciousId), null, `summarizeRun must return null for ${maliciousId}`);
+    } else {
+      assert.throws(() => service.summarizeRun(maliciousId), /Invalid run id/, `summarizeRun must reject native traversal ${maliciousId}`);
+    }
+    assert.equal(service.getRunDiagnostics(maliciousId), null, `getRunDiagnostics must return null for ${maliciousId}`);
+  }
+  assert.equal(service.summarizeRun("ext-nonexistent-run-0001"), null, "Missing ext-* run must return null instead of throwing");
+
+  // 验证终态已有 summary.json 时 summarizeRun 不再扫描 journal.jsonl，且 getRunDiagnostics 支持动态总数和 blob 回退
+  const diagRunId = "ext-diag-blob-0001";
+  const diagRunDir = path.join(extRunsDir, diagRunId);
+  const diagBlobsDir = path.join(diagRunDir, "blobs");
+  fs.mkdirSync(diagBlobsDir, { recursive: true });
+  const blobState = {
+    v: 1,
+    action_seq: 1,
+    current_room: "level_BxC",
+    player: { x: 4, y: 5, elevation: 0, viewer_actor_index: 0 }
+  };
+  const blobJson = JSON.stringify(blobState);
+  const blobDigest = require("node:crypto").createHash("sha256").update(blobJson, "utf8").digest("hex");
+  fs.writeFileSync(path.join(diagBlobsDir, `${blobDigest}.json`), blobJson, "utf8");
+  fs.writeFileSync(path.join(diagRunDir, "manifest.json"), JSON.stringify({
+    run_id: diagRunId,
+    run_kind: "external_play",
+    execution_class: "external",
+    benchmark_eligible: false,
+    created_at: "2026-08-03T10:00:00.000Z",
+    max_actions: 512
+  }));
+  fs.writeFileSync(path.join(diagRunDir, "summary.json"), JSON.stringify({
+    summary_schema_version: 1,
+    run_id: diagRunId,
+    outcome: "won",
+    is_partial: false,
+    started_at: "2026-08-03T10:00:01.000Z",
+    ended_at: "2026-08-03T10:01:00.000Z",
+    elapsed_seconds: 59,
+    gems_collected: 12,
+    gems_total: 120,
+    rooms_visited: 4,
+    rooms_total: 64,
+    actions_total: 1,
+    novelty: 100,
+    declared_cli: "stdio-mcp",
+    declared_model: "blob-model",
+    route: ["level_BxC"],
+    progress_curve: []
+  }));
+  const diagJournalPath = path.join(diagRunDir, "journal.jsonl");
+  fs.writeFileSync(diagJournalPath, JSON.stringify({
+    type: "action_committed",
+    action_seq: 1,
+    action_record: {
+      seq: 1,
+      post_viewer_state: null,
+      post_viewer_state_digest: blobDigest,
+      sanitized_status: { current_room: "level_BxC", collected_gems_count: 1 }
+    }
+  }) + "\n", "utf8");
+
+  const origOpenSync = fs.openSync;
+  const origReadFileSync = fs.readFileSync;
+  let journalReadsDuringSummary = 0;
+  fs.openSync = function (filePath, ...rest) {
+    if (path.resolve(String(filePath)) === path.resolve(diagJournalPath)) journalReadsDuringSummary += 1;
+    return origOpenSync.call(this, filePath, ...rest);
+  };
+  fs.readFileSync = function (filePath, ...rest) {
+    if (path.resolve(String(filePath)) === path.resolve(diagJournalPath)) journalReadsDuringSummary += 1;
+    return origReadFileSync.call(this, filePath, ...rest);
+  };
+  try {
+    const diagSummaryCard = service.summarizeRun(diagRunId);
+    assert.equal(diagSummaryCard.model_name, "blob-model");
+    assert.equal(diagSummaryCard.novelty, 100);
+    assert.equal(journalReadsDuringSummary, 0, "终态已有 summary.json 时 summarizeRun 不应读取 journal.jsonl");
+  } finally {
+    fs.openSync = origOpenSync;
+    fs.readFileSync = origReadFileSync;
+  }
+
+  const diagResult = service.getRunDiagnostics(diagRunId);
+  assert.equal(diagResult.room_total, 64, "getRunDiagnostics 应优先使用 summary.rooms_total");
+  assert.equal(diagResult.gem_total, 120, "getRunDiagnostics 应优先使用 summary.gems_total");
+  assert.equal(diagResult.max_actions, 512, "getRunDiagnostics 应优先使用 manifest.max_actions");
+  assert.deepEqual(diagResult.trajectory, [{ seq: 1, room: "level_BxC", x: 4, y: 5 }], "getRunDiagnostics 应支持 post_viewer_state_digest blob 回退");
+  service.deleteRun(diagRunId);
+
   console.log("external-runs-display tests passed");
 } finally {
   try {

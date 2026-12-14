@@ -47,12 +47,21 @@ async function testPortMigration() {
   });
 
   try {
-    // 3. 等待服务自动迁移并写入元数据
+    // 3. 等待服务自动迁移并写入元数据，同时断言绝不能抢先写入被占用的旧端口 basePort
     const expectedPort = basePort + 1;
     const deadline = Date.now() + 15000;
     let success = false;
+    let sawStaleBasePortInServerJson = false;
 
     while (Date.now() < deadline) {
+      if (fs.existsSync(serverJsonPath)) {
+        try {
+          const observedServerData = JSON.parse(fs.readFileSync(serverJsonPath, "utf8"));
+          if (observedServerData.port === basePort) {
+            sawStaleBasePortInServerJson = true;
+          }
+        } catch (_e) {}
+      }
       if (fs.existsSync(stateFilePath) && fs.existsSync(serverJsonPath)) {
         try {
           const stateData = JSON.parse(fs.readFileSync(stateFilePath, "utf8"));
@@ -63,9 +72,10 @@ async function testPortMigration() {
           }
         } catch (_e) {}
       }
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 30));
     }
 
+    assert.equal(sawStaleBasePortInServerJson, false, `端口迁移前 server.json 不得抢先写入被占用的旧端口 ${basePort}`);
     assert.ok(success, `服务未能在超时内迁移到端口 ${expectedPort}。输出:\n${serverOutput}`);
 
     // 4. 验证元数据与实际端口完全一致

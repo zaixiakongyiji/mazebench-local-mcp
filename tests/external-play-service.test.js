@@ -1638,6 +1638,276 @@ async function runTests() {
         if (run35A) run35A.cleanup();
         if (run35B) run35B.cleanup();
       }
+      console.log("  [Test 36] SummaryBuilder dynamic totals (>90 gems) and in-memory novelty with blob fallback");
+      {
+        const blobTestDir = fs.mkdtempSync(path.join(os.tmpdir(), "mazebench-summary-blob-"));
+        const blobsDir = path.join(blobTestDir, "blobs");
+        fs.mkdirSync(blobsDir, { recursive: true });
+        try {
+          const bigGems = new Set(Array.from({ length: 95 }, (_, idx) => `level_A:gem:${idx},0,0`));
+          const bigBundle = {
+            defaultLevelId: "level_A",
+            levels: [{ id: "level_A" }, { id: "level_B" }, { id: "level_C" }],
+            levelStates: {
+              level_A: { actors: Array.from({ length: 60 }, () => ({ type: "gem" })) },
+              level_B: { actors: Array.from({ length: 40 }, () => ({ type: "gem" })) },
+              level_C: { actors: [{ type: "box" }] }
+            }
+          };
+          const overflowState = JSON.stringify({
+            v: 1,
+            action_seq: 2,
+            current_room: "level_B",
+            player: { x: 3, y: 4, elevation: 0, viewer_actor_index: 0 }
+          });
+          const overflowDigest = crypto.createHash("sha256").update(overflowState, "utf8").digest("hex");
+          fs.writeFileSync(path.join(blobsDir, `${overflowDigest}.json`), overflowState, "utf8");
+          const fakeJournalPath = path.join(blobTestDir, "journal.jsonl");
+          fs.writeFileSync(fakeJournalPath, "SHOULD_NOT_BE_READ\n", "utf8");
+
+          const origReadFileSync = fs.readFileSync;
+          let journalReadCount = 0;
+          fs.readFileSync = function (p, ...rest) {
+            if (path.resolve(String(p)) === path.resolve(fakeJournalPath)) {
+              journalReadCount += 1;
+              throw new Error("SummaryBuilder must not read journal.jsonl");
+            }
+            return origReadFileSync.call(this, p, ...rest);
+          };
+          try {
+            const summaryWithBundle = SummaryBuilder.buildSummary({
+              runId: "ext-12345678-1234-1234-1234-1234567890ab",
+              runDir: blobTestDir,
+              manifest: {},
+              startedAt: "2026-08-01T00:00:00.000Z",
+              finalizeStartedAt: "2026-08-01T00:01:00.000Z",
+              lastActionSeq: 2,
+              winThreshold: 100,
+              worldBundle: bigBundle,
+              gameSession: {
+                collectedGemIds: bigGems,
+                visitedLevels: new Set(["level_A", "level_B"])
+              },
+              actionRecords: [
+                { seq: 1, post_viewer_state: { current_room: "level_A", player: { x: 1, y: 1 } } },
+                { seq: 2, post_viewer_state: null, post_viewer_state_digest: overflowDigest }
+              ],
+              declaredCli: "stdio-mcp",
+              modelName: "high-gem-model"
+            }, "action_limit");
+
+            assert.equal(summaryWithBundle.gems_collected, 95);
+            assert.equal(summaryWithBundle.gems_total, 100);
+            assert.equal(summaryWithBundle.rooms_total, 3);
+            assert.equal(summaryWithBundle.novelty, 100);
+            assert.ok(validateSummary(summaryWithBundle));
+            assert.equal(journalReadCount, 0);
+
+            // 无 worldBundle 时也能正确回退而不因 >90 宝石触发断言失败
+            const summaryFallback = SummaryBuilder.buildSummary({
+              runId: "ext-12345678-1234-1234-1234-1234567890ac",
+              manifest: {},
+              startedAt: "2026-08-01T00:00:00.000Z",
+              finalizeStartedAt: "2026-08-01T00:01:00.000Z",
+              lastActionSeq: 2,
+              winThreshold: 96,
+              worldBundle: null,
+              gameSession: {
+                collectedGemIds: bigGems,
+                visitedLevels: new Set(["level_A"])
+              },
+              actionRecords: [
+                { seq: 1, post_viewer_state: { current_room: "level_A", player: { x: 1, y: 1 } } },
+                { seq: 2, post_viewer_state: { current_room: "level_A", player: { x: 1, y: 1 } } }
+              ],
+              declaredCli: "stdio-mcp",
+              modelName: "fallback-gem-model"
+            }, "action_limit");
+            assert.equal(summaryFallback.gems_collected, 95);
+            assert.equal(summaryFallback.gems_total, 96);
+            assert.equal(summaryFallback.rooms_total, 256);
+            assert.equal(summaryFallback.novelty, 50);
+            assert.ok(validateSummary(summaryFallback));
+          } finally {
+            fs.readFileSync = origReadFileSync;
+          }
+        } finally {
+          fs.rmSync(blobTestDir, { recursive: true, force: true });
+        }
+      }
+
+      const createLocalController = async (svc, name) => {
+        const res = await svc.handleControllerSession(svc.mcpBootstrapNonce, { name });
+        return svc.validateControllerToken(`Bearer ${res.controller_token}`);
+      };
+
+      console.log("  [Test 37] getResumeRequests entry_id and 0.0.0.0 review_url localhost formatting");
+      {
+        const resumeDataHome = fs.mkdtempSync(path.join(os.tmpdir(), "mazebench-resume-meta-"));
+        const resumeSvc = new ExternalPlayService({
+          dataHome: resumeDataHome,
+          host: "0.0.0.0",
+          port: 4123,
+          defaultMaxActions: 5
+        });
+        await resumeSvc.initialize();
+        try {
+          const grp = await resumeSvc.createGroup({ mode: "concurrent", count: 2, maxActions: 5 });
+          const ctrl1 = await createLocalController(resumeSvc, "resume-meta-1");
+          const claim1 = await resumeSvc.claimRun(ctrl1, { model_name: "meta-model" }, "op-rm-1");
+          const ctrl2 = await createLocalController(resumeSvc, "resume-meta-2");
+          const pending = await resumeSvc.createResumeRequest(ctrl2, claim1.run_id);
+          assert.equal(pending.review_url, `http://localhost:4123/external-play/${claim1.run_id}#resume`, "0.0.0.0 应格式化为 localhost");
+          const list = resumeSvc.getResumeRequests();
+          const match = list.find((item) => item.request_id === pending.request_id);
+          assert.ok(match, "待审批列表必须包含该申请");
+          assert.equal(match.entry_id, claim1.entry_id, "getResumeRequests 必须返回正确的 manifest.entry_id");
+          assert.equal(match.group_id, grp.group_id);
+        } finally {
+          resumeSvc.shutdown();
+          fs.rmSync(resumeDataHome, { recursive: true, force: true });
+        }
+      }
+
+      console.log("  [Test 38] initialize({ writeServerJson: false }) delays server.json until publishListeningPort");
+      {
+        const delayedHome = fs.mkdtempSync(path.join(os.tmpdir(), "mazebench-delay-srv-"));
+        const delayedSvc = new ExternalPlayService({
+          dataHome: delayedHome,
+          host: "0.0.0.0",
+          port: 4300,
+          defaultMaxActions: 5
+        });
+        await delayedSvc.initialize({ writeServerJson: false });
+        try {
+          assert.equal(fs.existsSync(delayedSvc.serverJsonPath), false, "writeServerJson: false 初始化后不应写入 server.json");
+          delayedSvc._refreshClaimState();
+          assert.equal(fs.existsSync(delayedSvc.serverJsonPath), false, "_refreshClaimState 也不应抢先写入 server.json");
+          delayedSvc.publishListeningPort(4305);
+          assert.equal(fs.existsSync(delayedSvc.serverJsonPath), true, "publishListeningPort 后必须落盘 server.json");
+          const written = JSON.parse(fs.readFileSync(delayedSvc.serverJsonPath, "utf8"));
+          assert.equal(written.port, 4305);
+          assert.equal(written.url, "http://localhost:4305");
+        } finally {
+          delayedSvc.shutdown();
+          fs.rmSync(delayedHome, { recursive: true, force: true });
+        }
+      }
+
+      console.log("  [Test 39] DELETE /api/agent/runs/:runId traversal guard, cross-service cleanup & group unblock");
+      {
+        const { createAgentRunService } = require("../server/agent-runs");
+        const { getRunFinalNovelty } = require("../server/run-rankings");
+        const delRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mazebench-del-router-"));
+        const delHome = path.join(delRoot, "home");
+        const prevDataHome = process.env.MAZEBENCH_DATA_HOME;
+        process.env.MAZEBENCH_DATA_HOME = delHome;
+        const delSvc = new ExternalPlayService({ dataHome: delHome, port: 4400, defaultMaxActions: 5 });
+        await delSvc.initialize();
+        try {
+          const agentRunsSvc = createAgentRunService({
+            agentEnvironment: () => ({ docker: false, docker_installed: false }),
+            ensureDirectory: (d) => fs.mkdirSync(d, { recursive: true }),
+            getGame: () => ({ id: "maze", name: "Maze", worldMap: { levels: [{ id: "level_HxI" }] } }),
+            buildWorlds: { countWorldGems: () => 0 },
+            loadJson: (f, fb) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return fb; } },
+            rootDir: delRoot,
+            worldMaps: { defaultLevelIdForGame: () => "level_HxI", isMazeWorldLevelId: () => true }
+          });
+          const routerDel = createRequestRouter({
+            agentRuns: agentRunsSvc,
+            externalPlay: delSvc,
+            publicFileRoutes: new Map(),
+            readJsonBody: async () => ({}),
+            sendJson: (res, status, payload) => {
+              res.writeHead(status, { "Content-Type": "application/json" });
+              res.end(JSON.stringify(payload));
+            },
+            sendHtml: (res, status, body) => { res.writeHead(status); res.end(body); },
+            renderNotFound: () => "Not Found",
+            worldMaps: { defaultLevelIdForGame: () => "level_HxI", isMazeWorldLevelId: () => true }
+          });
+
+          const invokeDelete = async (rawPath) => {
+            let status = null;
+            let body = null;
+            const req = {
+              method: "DELETE",
+              url: rawPath,
+              headers: { host: "127.0.0.1:4400", "content-type": "application/json" },
+              socket: { remoteAddress: "127.0.0.1" }
+            };
+            const res = {
+              writeHead(s) { status = s; },
+              end(d) { try { body = d ? JSON.parse(d) : null; } catch { body = d; } }
+            };
+            try {
+              await routerDel.handleRequest(req, res);
+            } catch (err) {
+              // 模拟 app.js isExpectedRequestError 将标准 Error 转为 400
+              if (err instanceof Error && err.name === "Error" && err.code === undefined) {
+                status = 400;
+                body = { error: err.message };
+              } else {
+                status = 500;
+                body = { error: String(err) };
+              }
+            }
+            return { status, body };
+          };
+
+          // 1. 路径穿越必须返回 400，不得落入 500
+          const badExt = await invokeDelete("/api/agent/runs/ext-..%2Foutside");
+          assert.equal(badExt.status, 400, "ext-../ 路径穿越必须返回 400");
+          assert.equal(badExt.body?.code, "INVALID_ARGUMENT");
+          const badNative = await invokeDelete("/api/agent/runs/..%2Foutside");
+          assert.equal(badNative.status, 400, "非 ext- 路径穿越必须返回 400");
+
+          // 2. 创建 2 席运行组，认领两席并完结一席，再通过 DELETE /api/agent/runs/:runId 删除另一活跃席
+          const grpDel = await delSvc.createGroup({ mode: "concurrent", count: 2, maxActions: 1 });
+          const cA = await createLocalController(delSvc, "del-client-a");
+          const cB = await createLocalController(delSvc, "del-client-b");
+          const claimA = await delSvc.claimRun(cA, { model_name: "del-model-a" }, "op-del-a");
+          const claimB = await delSvc.claimRun(cB, { model_name: "del-model-b" }, "op-del-b");
+
+          // 让 runA 正常完结到 action_limit 终态
+          const runAObj = delSvc.getRun(claimA.run_id);
+          await runAObj.executeAction(cA, claimA.lease_id, claimA.lease_epoch, "rotate_camera_left", {}, "op-del-a-1");
+          for (let i = 0; i < 60 && runAObj.status !== "action_limit"; i++) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          assert.equal(runAObj.status, "action_limit");
+
+          // 给 runB 挂载模拟 SSE 订阅者、待审批 resume 请求与 noveltyCache
+          const runBObj = delSvc.getRun(claimB.run_id);
+          let sseClosed = false;
+          runBObj.subscribers.add({ end() { sseClosed = true; } });
+          const cC = await createLocalController(delSvc, "del-client-c");
+          const resReqB = await delSvc.createResumeRequest(cC, claimB.run_id);
+          assert.ok(delSvc.resumeRequests.has(resReqB.request_id));
+          getRunFinalNovelty(runBObj.runDir, null);
+
+          const delOk = await invokeDelete(`/api/agent/runs/${encodeURIComponent(claimB.run_id)}`);
+          assert.equal(delOk.status, 200);
+          assert.equal(delOk.body?.deleted, true);
+          assert.equal(delSvc.getRun(claimB.run_id), null, "ExternalPlayService 内存 run 必须同步清除");
+          assert.equal(fs.existsSync(runBObj.runDir), false, "run 目录必须被删除");
+          assert.equal(sseClosed, true, "删除 run 必须关闭 SSE 订阅连接");
+          assert.equal(delSvc.controllerRunBindings.has(cB.controllerId), false, "controller 绑定必须同步清理");
+          assert.equal(delSvc.resumeRequests.has(resReqB.request_id), false, "关联 resume 请求必须同步清理");
+
+          // 运行组不得卡在 running，应因席位取消+另一席终态而完成结算
+          const groupAfterDelete = delSvc.getGroup(grpDel.group_id);
+          assert.equal(groupAfterDelete.status, "completed", "删除归属活跃 run 后，运行组必须自动结算而非卡在 running");
+          const deletedEntry = groupAfterDelete.entries.find((e) => e.run_id === claimB.run_id);
+          assert.equal(deletedEntry.status, "cancelled");
+        } finally {
+          if (prevDataHome === undefined) delete process.env.MAZEBENCH_DATA_HOME;
+          else process.env.MAZEBENCH_DATA_HOME = prevDataHome;
+          delSvc.shutdown();
+          fs.rmSync(delRoot, { recursive: true, force: true });
+        }
+      }
     } finally {
       await new Promise((r) => setTimeout(r, 60));
       test23Service.shutdown();

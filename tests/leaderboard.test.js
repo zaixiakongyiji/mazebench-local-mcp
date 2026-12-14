@@ -312,6 +312,62 @@ try {
     }
   }
 
+  // 验证 getRunFinalNovelty 分块读盘（不整文件 readFileSync journal）、blob 回退及 invalidateNoveltyCache
+  {
+    const crypto = require("node:crypto");
+    const { getRunFinalNovelty, invalidateNoveltyCache } = require("../server/run-rankings");
+    const novRunId = "ext-novelty-blob-cache";
+    const novRunDir = path.join(extRunsDir, novRunId);
+    const novBlobsDir = path.join(novRunDir, "blobs");
+    fs.mkdirSync(novBlobsDir, { recursive: true });
+    const state1 = JSON.stringify({ current_room: "level_AxA", player: { x: 1, y: 1 } });
+    const digest1 = crypto.createHash("sha256").update(state1, "utf8").digest("hex");
+    fs.writeFileSync(path.join(novBlobsDir, `${digest1}.json`), state1, "utf8");
+    const journalPath = path.join(novRunDir, "journal.jsonl");
+    const line1 = JSON.stringify({
+      type: "action_committed",
+      action_seq: 1,
+      action_record: { seq: 1, post_viewer_state: null, post_viewer_state_digest: digest1 }
+    });
+    const line2 = JSON.stringify({
+      type: "action_committed",
+      action_seq: 2,
+      action_record: { seq: 2, post_viewer_state: null, post_viewer_state_digest: digest1 }
+    });
+    fs.writeFileSync(journalPath, `${line1}\n${line2}\n`, "utf8");
+
+    const origReadFileSync = fs.readFileSync;
+    let bulkJournalReads = 0;
+    fs.readFileSync = function (filePath, ...rest) {
+      if (path.resolve(String(filePath)) === path.resolve(journalPath)) {
+        bulkJournalReads += 1;
+        throw new Error("getRunFinalNovelty must not readFileSync journal.jsonl");
+      }
+      return origReadFileSync.call(this, filePath, ...rest);
+    };
+    try {
+      const firstNovelty = getRunFinalNovelty(novRunDir, null);
+      assert.equal(firstNovelty, 50, "1 novel + 1 repeated cell via blob fallback should be 50%");
+      assert.equal(bulkJournalReads, 0);
+
+      // 覆盖 journal 且保持相同 mtime，验证 invalidateNoveltyCache 后重算新值
+      const prevStat = fs.statSync(journalPath);
+      const line3 = JSON.stringify({
+        type: "action_committed",
+        action_seq: 2,
+        action_record: { seq: 2, post_viewer_state: { current_room: "level_AxA", player: { x: 2, y: 1 } } }
+      });
+      fs.writeFileSync(journalPath, `${line1}\n${line3}\n`, "utf8");
+      fs.utimesSync(journalPath, prevStat.atime, prevStat.mtime);
+      invalidateNoveltyCache(novRunDir);
+      const refreshedNovelty = getRunFinalNovelty(novRunDir, null);
+      assert.equal(refreshedNovelty, 100, "invalidateNoveltyCache must evict stale novelty entry");
+    } finally {
+      fs.readFileSync = origReadFileSync;
+      fs.rmSync(novRunDir, { recursive: true, force: true });
+    }
+  }
+
   console.log("Leaderboard unit tests passed successfully!");
 } finally {
   try {

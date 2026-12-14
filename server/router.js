@@ -615,7 +615,7 @@ function createRequestRouter({
           sendJson(response, 200, {
             base_viewer_state: run.baseViewerState,
             current_viewer_state: run.currentViewerState,
-            visited_levels: Array.from(run.gameSession?.visitedLevels || []),
+            visited_levels: Array.from(run.gameSession?.visitedLevels || run.visitedLevels || []),
             world_bundle_digest: run.worldBundleDigest,
             action_seq: run.lastActionSeq,
             as_of_event_id: run.lastEventId,
@@ -974,7 +974,21 @@ function createRequestRouter({
       const runId = decodeURIComponent(segments[3]);
 
       if (request.method === "DELETE") {
-        sendJson(response, 200, agentRuns.deleteRun(runId));
+        try {
+          if (/^ext-/i.test(runId) && externalPlay) {
+            await externalPlay.deleteRun(runId);
+          }
+          sendJson(response, 200, agentRuns.deleteRun(runId));
+        } catch (err) {
+          if (err && typeof err === "object" && Number.isInteger(err.status)) {
+            sendJson(response, err.status, {
+              error: err.message || "Request failed",
+              ...(err.code ? { code: err.code } : {})
+            });
+            return;
+          }
+          throw err;
+        }
         return;
       }
 

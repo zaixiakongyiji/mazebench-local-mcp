@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { getRunFinalNovelty, rankCompetitionEntries } = require("./run-rankings");
@@ -13,9 +14,17 @@ function readJson(filePath, fallback = null) {
 }
 
 function writeJsonAtomic(filePath, value) {
-  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  fs.renameSync(tempPath, filePath);
+  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
+  try {
+    fs.writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    fs.renameSync(tempPath, filePath);
+  } finally {
+    if (fs.existsSync(tempPath)) {
+      try {
+        fs.rmSync(tempPath, { force: true });
+      } catch (_cleanupError) {}
+    }
+  }
 }
 
 class ExternalRunGroupStore {
@@ -188,8 +197,12 @@ class ExternalRunGroupStore {
       gemsCollected = Number(summary.gems_collected) || 0;
     } else if (run) {
       if (run.startedAt) {
-        roomsVisited = run.gameSession?.visitedLevels ? run.gameSession.visitedLevels.size : 1;
-        gemsCollected = run.gameSession?.collectedGemIds ? run.gameSession.collectedGemIds.size : 0;
+        roomsVisited = run.gameSession?.visitedLevels
+          ? run.gameSession.visitedLevels.size
+          : (run.visitedLevels ? run.visitedLevels.size : 1);
+        gemsCollected = run.gameSession?.collectedGemIds
+          ? run.gameSession.collectedGemIds.size
+          : (Number.isFinite(run.collectedGemCount) ? run.collectedGemCount : 0);
       }
     }
 
@@ -213,17 +226,6 @@ class ExternalRunGroupStore {
   describe(groupId) {
     const record = this.get(groupId);
     if (!record) return null;
-    if (!record.result) {
-      const currentEntries = record.manifest.entries.map((entry) => this.entryResult(entry));
-      const allTerminal = currentEntries.every((entry) => TERMINAL_STATUSES.has(entry.status));
-      if (allTerminal) {
-        try {
-          this.maybeFinalize(groupId);
-        } catch (_err) {
-          // Keep status as 'finalizing' while write fails
-        }
-      }
-    }
     if (record.result) {
       return {
         ...record.manifest,
@@ -234,6 +236,21 @@ class ExternalRunGroupStore {
     }
     const entries = record.manifest.entries.map((entry) => this.entryResult(entry));
     const allTerminal = entries.every((entry) => TERMINAL_STATUSES.has(entry.status));
+    if (allTerminal) {
+      try {
+        this.maybeFinalize(groupId, entries);
+      } catch (_err) {
+        // Keep status as 'finalizing' while write fails
+      }
+      if (record.result) {
+        return {
+          ...record.manifest,
+          status: "completed",
+          entries: record.result.entries,
+          result: record.result
+        };
+      }
+    }
     const anyStarted = entries.some((entry) => entry.status !== "armed");
     const status = allTerminal ? "finalizing" : (anyStarted ? "running" : "awaiting_claim");
     return {
@@ -251,10 +268,12 @@ class ExternalRunGroupStore {
       .sort((left, right) => String(right.created_at).localeCompare(String(left.created_at)));
   }
 
-  maybeFinalize(groupId) {
+  maybeFinalize(groupId, precomputedEntries = null) {
     const record = this.get(groupId);
     if (!record || record.result) return record?.result || null;
-    const entries = record.manifest.entries.map((entry) => this.entryResult(entry));
+    const entries = Array.isArray(precomputedEntries)
+      ? precomputedEntries
+      : record.manifest.entries.map((entry) => this.entryResult(entry));
     const allTerminal = entries.every((entry) => TERMINAL_STATUSES.has(entry.status));
     if (!allTerminal) return null;
 

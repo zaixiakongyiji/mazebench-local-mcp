@@ -290,11 +290,74 @@ const LOCAL_AGENT_IMAGE_LABELS = Object.freeze({
   kimi: "org.mazebench.local-kimi.version"
 });
 
+function commandExistsOnWindows(bin, env = enrichedPathEnv()) {
+  if (!bin || typeof bin !== "string") return false;
+  const pathValues = [];
+  if (env.PATH) pathValues.push(env.PATH);
+  for (const [key, value] of Object.entries(env)) {
+    if (key !== "PATH" && key.toLowerCase() === "path" && value) {
+      pathValues.push(value);
+    }
+  }
+  const pathDirs = [];
+  const seenDirs = new Set();
+  for (const rawPath of pathValues) {
+    for (const part of String(rawPath).split(path.delimiter)) {
+      const dir = part.trim().replace(/^"(.*)"$/, "$1");
+      if (dir && !seenDirs.has(dir.toLowerCase())) {
+        seenDirs.add(dir.toLowerCase());
+        pathDirs.push(dir);
+      }
+    }
+  }
+  const pathextKey = Object.keys(env).find((key) => key.toLowerCase() === "pathext") || "PATHEXT";
+  const rawExts = String(env[pathextKey] || ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((ext) => ext.trim())
+    .filter(Boolean);
+  const hasExtension = Boolean(path.extname(bin));
+  const candidates = hasExtension ? [bin] : [bin, ...rawExts.map((ext) => `${bin}${ext}`)];
+
+  for (const dir of pathDirs) {
+    for (const candidate of candidates) {
+      try {
+        if (fs.statSync(path.join(dir, candidate)).isFile()) return true;
+      } catch (_error) {}
+    }
+  }
+  return false;
+}
+
+function commandExistsSync(bin, env = enrichedPathEnv()) {
+  if (process.platform === "win32") {
+    return commandExistsOnWindows(bin, env);
+  }
+  return spawnSync("sh", ["-c", `command -v ${JSON.stringify(bin)}`], {
+    encoding: "utf8",
+    env
+  }).status === 0;
+}
+
+async function commandExistsAsync(bin, env = enrichedPathEnv()) {
+  if (process.platform === "win32") {
+    return commandExistsOnWindows(bin, env);
+  }
+  try {
+    await execFileAsync("sh", ["-c", "command -v \"$1\"", "sh", bin], {
+      encoding: "utf8",
+      env,
+      timeout: 3000
+    });
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
 // A container run needs BOTH the docker binary AND a reachable daemon. Report
 // them separately so the UI can say "install Docker" vs "start Docker".
 function dockerState() {
-  const installed =
-    spawnSync("sh", ["-c", "command -v docker"], { encoding: "utf8", env: enrichedPathEnv() }).status === 0;
+  const installed = commandExistsSync("docker");
 
   if (!installed) {
     return { installed: false, running: false, image: false, imageVersions: {} };
@@ -390,11 +453,7 @@ function agentEnvironment(options = {}) {
     return agentEnvironmentCache?.value || { checking: true };
   }
 
-  const probe = (bin) =>
-    spawnSync("sh", ["-c", `command -v ${JSON.stringify(bin)}`], {
-      encoding: "utf8",
-      env: enrichedPathEnv()
-    }).status === 0;
+  const probe = (bin) => commandExistsSync(bin);
   const probeCommand = (bin, args, timeout = 5000) =>
     spawnSync(bin, args, {
       encoding: "utf8",
@@ -467,18 +526,7 @@ async function agentEnvironmentAsync(options = {}) {
   }
   if (agentEnvironmentPromise) return agentEnvironmentPromise;
 
-  const commandExists = async (bin) => {
-    try {
-      await execFileAsync("sh", ["-c", "command -v \"$1\"", "sh", bin], {
-        encoding: "utf8",
-        env: enrichedPathEnv(),
-        timeout: 3000
-      });
-      return true;
-    } catch (_error) {
-      return false;
-    }
-  };
+  const commandExists = (bin) => commandExistsAsync(bin);
   const runCommand = async (bin, args, timeout = 5000) => {
     try {
       return await execFileAsync(bin, args, {
