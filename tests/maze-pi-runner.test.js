@@ -1074,7 +1074,7 @@ test("Startup stop() race: cancelling during in-flight auth or pre-spawn HTTP ne
       sourcePiAgentDir: sourcePiDir,
       piBin: fakePi,
       model: "google-ai-ultra/gemini-3.5-flash-lite",
-      createRun: true,
+      create: true,
       maxTokens: 5000,
       quiet: true
     });

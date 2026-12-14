@@ -6,7 +6,7 @@ const { browserHostForBind } = require("./server/network");
 
 const server = http.createServer(createRequestHandler());
 
-let shutdownStarted = false;
+let shutdownPromise = null;
 
 function clearStateFileSync() {
   if (process.env.MAZEBENCH_STATE_FILE) {
@@ -31,19 +31,21 @@ function handleShutdown() {
 }
 
 // SIGINT/SIGTERM 先异步等待生命周期清理（含托管 Pi Runner 停机与临时凭据回收）再退出
-async function handleShutdownAsync() {
-  if (shutdownStarted) return;
-  shutdownStarted = true;
-  if (externalPlay) {
-    try {
-      if (typeof externalPlay.shutdownAsync === "function") {
-        await externalPlay.shutdownAsync();
-      } else {
-        externalPlay.shutdown();
-      }
-    } catch (_e) {}
-  }
-  clearStateFileSync();
+function handleShutdownAsync() {
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    if (externalPlay) {
+      try {
+        if (typeof externalPlay.shutdownAsync === "function") {
+          await externalPlay.shutdownAsync();
+        } else {
+          externalPlay.shutdown();
+        }
+      } catch (_e) {}
+    }
+    clearStateFileSync();
+  })();
+  return shutdownPromise;
 }
 
 async function startServer() {

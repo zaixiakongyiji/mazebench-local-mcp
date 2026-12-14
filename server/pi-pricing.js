@@ -122,12 +122,25 @@ function normalizeTiers(rawTiers) {
   return tiers;
 }
 
+function parseStrictNonNegativeRate(raw) {
+  if (typeof raw === "number") {
+    return isValidRate(raw) ? raw : NaN;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return NaN;
+    const num = Number(trimmed);
+    return isValidRate(num) ? num : NaN;
+  }
+  return NaN;
+}
+
 function normalizePricingOverride(pricingOverride, { provider = "", modelId = "" } = {}) {
   if (!pricingOverride || typeof pricingOverride !== "object" || Array.isArray(pricingOverride)) {
     return null;
   }
-  const input = pricingOverride.input !== undefined ? Number(pricingOverride.input) : NaN;
-  const output = pricingOverride.output !== undefined ? Number(pricingOverride.output) : NaN;
+  const input = parseStrictNonNegativeRate(pricingOverride.input);
+  const output = parseStrictNonNegativeRate(pricingOverride.output);
   if (!isValidRate(input) || !isValidRate(output)) {
     return null;
   }
@@ -137,8 +150,12 @@ function normalizePricingOverride(pricingOverride, { provider = "", modelId = ""
   const rawCacheWrite = pricingOverride.cache_write !== undefined
     ? pricingOverride.cache_write
     : pricingOverride.cacheWrite;
-  const cacheRead = rawCacheRead !== undefined ? Number(rawCacheRead) : 0;
-  const cacheWrite = rawCacheWrite !== undefined ? Number(rawCacheWrite) : 0;
+  const cacheRead = rawCacheRead === undefined || (typeof rawCacheRead === "string" && rawCacheRead.trim() === "")
+    ? 0
+    : parseStrictNonNegativeRate(rawCacheRead);
+  const cacheWrite = rawCacheWrite === undefined || (typeof rawCacheWrite === "string" && rawCacheWrite.trim() === "")
+    ? 0
+    : parseStrictNonNegativeRate(rawCacheWrite);
   if (!isValidRate(cacheRead) || !isValidRate(cacheWrite)) {
     return null;
   }

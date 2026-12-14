@@ -699,10 +699,19 @@
           seat.model_name = trimmedName;
         }
         if (draft.override_enabled) {
-          const inputPrice = Number(draft.price_input);
-          const outputPrice = Number(draft.price_output);
-          const cacheRead = draft.price_cache_read === "" ? 0 : Number(draft.price_cache_read);
-          const cacheWrite = draft.price_cache_write === "" ? 0 : Number(draft.price_cache_write);
+          const rawInput = String(draft.price_input ?? "").trim();
+          const rawOutput = String(draft.price_output ?? "").trim();
+          const rawCacheRead = String(draft.price_cache_read ?? "").trim();
+          const rawCacheWrite = String(draft.price_cache_write ?? "").trim();
+          if (!rawInput || !rawOutput) {
+            throw new Error(isZh()
+              ? `席位 #${i + 1} 启用自定义单价时必须填写输入和输出单价`
+              : `Seat #${i + 1} custom pricing requires input and output rates`);
+          }
+          const inputPrice = Number(rawInput);
+          const outputPrice = Number(rawOutput);
+          const cacheRead = rawCacheRead === "" ? 0 : Number(rawCacheRead);
+          const cacheWrite = rawCacheWrite === "" ? 0 : Number(rawCacheWrite);
           if (!Number.isFinite(inputPrice) || inputPrice < 0 || !Number.isFinite(outputPrice) || outputPrice < 0
               || !Number.isFinite(cacheRead) || cacheRead < 0 || !Number.isFinite(cacheWrite) || cacheWrite < 0) {
             throw new Error(isZh()

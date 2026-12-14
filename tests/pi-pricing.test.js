@@ -7,6 +7,7 @@ const os = require("node:os");
 const {
   resolveModelPricing,
   estimateTurnCost,
+  normalizePricingOverride,
   discoverPiAiDataDir,
   clearPricingCache
 } = require("../server/pi-pricing");
@@ -321,4 +322,33 @@ test("real installed @earendil-works/pi-ai catalog lookup (when available)", (t)
   assertStrictSixFields(res.api_pricing);
   assert.equal(res.api_pricing.provider, "google");
   assert.ok(res.api_pricing.input > 0 && res.api_pricing.output > 0);
+});
+
+test("normalizePricingOverride strictly rejects null, empty strings, whitespace, and booleans", () => {
+  const invalidPayloads = [
+    { input: null, output: 1 },
+    { input: 1, output: null },
+    { input: "", output: "2" },
+    { input: "   ", output: "2" },
+    { input: "1", output: "" },
+    { input: true, output: 2 },
+    { input: 1, output: false },
+    { input: 1, output: 2, cache_read: null },
+    { input: 1, output: 2, cache_write: true },
+    { input: 1, output: 2, cache_read: "abc" }
+  ];
+  for (const payload of invalidPayloads) {
+    assert.equal(
+      normalizePricingOverride(payload, { provider: "custom", modelId: "m" }),
+      null,
+      `Must reject invalid pricing override: ${JSON.stringify(payload)}`
+    );
+  }
+
+  const validZero = normalizePricingOverride({ input: 0, output: "0", cache_read: "", cache_write: "  " }, { provider: "custom", modelId: "m" });
+  assertStrictSixFields(validZero);
+  assert.equal(validZero.input, 0);
+  assert.equal(validZero.output, 0);
+  assert.equal(validZero.cache_read, 0);
+  assert.equal(validZero.cache_write, 0);
 });

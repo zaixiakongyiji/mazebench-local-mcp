@@ -989,13 +989,27 @@ async function runTests() {
     fs.appendFileSync(restartRun.journalPath, `${JSON.stringify(crashRecord)}\n`, "utf8");
 
     let asyncShutdownNotified = false;
+    let asyncShutdownCalls = 0;
+    let releaseAsyncShutdown;
+    const asyncShutdownGate = new Promise((resolve) => { releaseAsyncShutdown = resolve; });
     service.registerLifecycleListener(async (ev) => {
       if (ev.type === "shutdown" && ev.sync === false) {
-        await new Promise((r) => setTimeout(r, 10));
+        asyncShutdownCalls += 1;
+        await asyncShutdownGate;
         asyncShutdownNotified = true;
       }
     });
-    await service.shutdownAsync();
+    // 重入调用 shutdownAsync() 必须共享同一个未完成 Promise，不可提前 resolve
+    const p1 = service.shutdownAsync();
+    const p2 = service.shutdownAsync();
+    assert.strictEqual(p1, p2, "Re-entrant shutdownAsync must return the exact same in-flight promise");
+    let secondResolvedEarly = false;
+    p2.then(() => { secondResolvedEarly = true; });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(secondResolvedEarly, false, "Second shutdownAsync caller must wait for in-flight cleanup");
+    releaseAsyncShutdown();
+    await Promise.all([p1, p2]);
+    assert.equal(asyncShutdownCalls, 1, "Async shutdown listener must run once");
     assert.equal(asyncShutdownNotified, true, "shutdownAsync must await async lifecycle listeners");
     assert.equal(service.runnerTokens.size, 0, "shutdown must clear runnerTokens");
 
@@ -1007,6 +1021,26 @@ async function runTests() {
       await waitForTerminal(recovered);
       assert.equal(recovered.status, "token_limit");
       assert.equal(recovered.tokenUsage.total_tokens, 2600);
+
+      // 验证异步 shutdownAsync() 在途时发生同步 shutdown()（如 process exit 兜底），仍须执行同步停机与核心清理且不重复执行
+      let syncFallbackTriggered = false;
+      let releaseService2Async;
+      const service2AsyncGate = new Promise((resolve) => { releaseService2Async = resolve; });
+      service2.registerLifecycleListener(async (ev) => {
+        if (ev.type === "shutdown" && ev.sync === false) {
+          await service2AsyncGate;
+        }
+        if (ev.type === "shutdown" && ev.sync === true) {
+          syncFallbackTriggered = true;
+        }
+      });
+      const s2AsyncPromise = service2.shutdownAsync();
+      await new Promise((r) => setTimeout(r, 10));
+      service2.shutdown();
+      assert.equal(syncFallbackTriggered, true, "Sync shutdown fallback must run when shutdownAsync is still in flight");
+      assert.equal(service2.serviceState, "SHUTDOWN");
+      releaseService2Async();
+      await s2AsyncPromise;
     } finally {
       service2.shutdown();
     }

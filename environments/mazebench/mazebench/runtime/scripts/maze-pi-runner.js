@@ -1122,7 +1122,7 @@ function startPiSession(options = {}) {
             // 审批通过后即绑定 run_id 并立即补报暂存的 token 账本（防止模型直接调用 observe/动作而非二次 resume 时漏报）
             if (!boundRunId) {
               boundRunId = approvalInfo.runId;
-              options.onRunBound?.(boundRunId);
+              onRunBound(boundRunId);
             }
             flushPendingReports(boundRunId);
             await reportQueue.catch(() => {});
@@ -1521,19 +1521,19 @@ function parseCliArgs(argv) {
       i = r.nextIndex;
     } else if (flag === "--price-input") {
       const r = readVal(flag, inlineVal, i);
-      args.priceInput = Number(r.value);
+      args.priceInput = String(r.value).trim() === "" ? NaN : Number(r.value);
       i = r.nextIndex;
     } else if (flag === "--price-output") {
       const r = readVal(flag, inlineVal, i);
-      args.priceOutput = Number(r.value);
+      args.priceOutput = String(r.value).trim() === "" ? NaN : Number(r.value);
       i = r.nextIndex;
     } else if (flag === "--price-cache-read") {
       const r = readVal(flag, inlineVal, i);
-      args.priceCacheRead = Number(r.value);
+      args.priceCacheRead = String(r.value).trim() === "" ? NaN : Number(r.value);
       i = r.nextIndex;
     } else if (flag === "--price-cache-write") {
       const r = readVal(flag, inlineVal, i);
-      args.priceCacheWrite = Number(r.value);
+      args.priceCacheWrite = String(r.value).trim() === "" ? NaN : Number(r.value);
       i = r.nextIndex;
     } else {
       throw new Error(`Unknown option: ${token}`);

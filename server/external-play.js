@@ -419,7 +419,9 @@ class ExternalPlayService {
     this.worldBundleProvider = options.worldBundleProvider || null;
 
     this.serviceState = "INITIALIZING";
-    this._shutdownDone = false;
+    this._shutdownPromise = null;
+    this._shutdownCompleted = false;
+    this._shutdownCoreDone = false;
     this.instanceId = options.instanceId || `srv-${crypto.randomUUID()}`;
     this.activeRunId = null;
     this.activeGroupId = null;
@@ -467,7 +469,9 @@ class ExternalPlayService {
     this.viewerKeyPath = path.join(this.dataHome, "viewer-signing.key");
 
     this.serviceState = "INITIALIZING";
-    this._shutdownDone = false;
+    this._shutdownPromise = null;
+    this._shutdownCompleted = false;
+    this._shutdownCoreDone = false;
 
     // 1. Assert isolations
     fs.mkdirSync(this.runsDir, { recursive: true });
@@ -1847,6 +1851,8 @@ class ExternalPlayService {
   }
 
   _shutdownCore() {
+    if (this._shutdownCoreDone) return;
+    this._shutdownCoreDone = true;
     this.serviceState = "SHUTDOWN";
     if (this._cleanupTimer) {
       clearInterval(this._cleanupTimer);
@@ -1865,16 +1871,20 @@ class ExternalPlayService {
     this._clearServerJson();
   }
 
-  async shutdownAsync() {
-    if (this._shutdownDone) return;
-    this._shutdownDone = true;
-    await this._notifyLifecycle({ type: "shutdown", sync: false });
-    this._shutdownCore();
+  shutdownAsync() {
+    if (this._shutdownCompleted) return Promise.resolve();
+    if (this._shutdownPromise) return this._shutdownPromise;
+    this._shutdownPromise = (async () => {
+      await this._notifyLifecycle({ type: "shutdown", sync: false });
+      this._shutdownCore();
+      this._shutdownCompleted = true;
+    })();
+    return this._shutdownPromise;
   }
 
   shutdown() {
-    if (this._shutdownDone) return;
-    this._shutdownDone = true;
+    if (this._shutdownCompleted) return;
+    this._shutdownCompleted = true;
     this._notifyLifecycleSync({ type: "shutdown", sync: true });
     this._shutdownCore();
   }
