@@ -497,3 +497,62 @@ class CliCommandTests(TestCase):
                 mazebench_cli.main(["launch", "max_actions=100001", "open=false"]), 1
             )
             mock_popen.assert_not_called()
+
+    @mock.patch.object(mazebench_cli, "run_pi_play", return_value=0)
+    @mock.patch.object(mazebench_cli, "resolve_root", return_value=Path("/maze"))
+    def test_main_routes_pi_play_and_pi_bypassing_parse_args(
+        self, _resolve_root, run_pi_play
+    ):
+        raw_flags = [
+            "--model=google-ai-ultra/gemini-3.5-flash-lite",
+            "--max-tokens=200m",
+            "--server-url=http://127.0.0.1:3000",
+            "--create",
+        ]
+        self.assertEqual(mazebench_cli.main(["pi-play", *raw_flags]), 0)
+        run_pi_play.assert_called_once_with(Path("/maze"), raw_flags)
+
+        run_pi_play.reset_mock()
+        self.assertEqual(mazebench_cli.main(["pi", "--list-models"]), 0)
+        run_pi_play.assert_called_once_with(Path("/maze"), ["--list-models"])
+
+    @mock.patch("subprocess.call", return_value=0)
+    @mock.patch.object(mazebench_cli, "_require")
+    @mock.patch.object(mazebench_cli, "_node_bin", return_value="node")
+    def test_run_pi_play_invokes_pi_runner_script(
+        self, _node_bin, _require, mock_call
+    ):
+        root = Path("/maze")
+        args = ["--model=google-ai-ultra/gemini-3.5-flash-lite", "--thinking=low"]
+        result = mazebench_cli.run_pi_play(root, args)
+        self.assertEqual(result, 0)
+        mock_call.assert_called_once_with(
+            ["node", str(root / "scripts" / "maze-pi-runner.js"), *args],
+            cwd=str(root),
+        )
+
+    def test_mazebench_home_prefers_data_home_then_home_then_default(self):
+        with mock.patch.dict(
+            "os.environ",
+            {"MAZEBENCH_DATA_HOME": "/tmp/data-home", "MAZEBENCH_HOME": "/tmp/old-home"},
+            clear=True,
+        ):
+            self.assertEqual(mazebench_cli._mazebench_home(), Path("/tmp/data-home"))
+
+        with mock.patch.dict(
+            "os.environ",
+            {"MAZEBENCH_HOME": "/tmp/old-home"},
+            clear=True,
+        ):
+            self.assertEqual(mazebench_cli._mazebench_home(), Path("/tmp/old-home"))
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("MAZEBENCH_DATA_HOME", "MAZEBENCH_HOME")
+        }
+        with mock.patch.dict("os.environ", clean_env, clear=True):
+            self.assertEqual(
+                mazebench_cli._mazebench_home(), Path("~/.mazebench").expanduser()
+            )
+            self.assertIn("pi-play", mazebench_cli.USAGE)

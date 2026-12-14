@@ -60,6 +60,10 @@ Model-facing JSON observation (literal names by default):
 Local stdio MCP server for Codex & Claude Desktop:
   mazebench mcp
 
+Isolated local Pi runner for External Play (supports --create, --max-tokens, --resume, --list-models):
+  mazebench pi-play --model <provider/id> [--thinking low] [--create --max-tokens 200m]
+  mazebench pi --list-models
+
 Interactive command REPL:
   mazebench play [level=HxI view=top-diagonal]
 
@@ -288,7 +292,9 @@ def run_json(root: Path, pairs: dict[str, str], flags: list[str]) -> int:
 
 
 def _mazebench_home() -> Path:
-    return Path(os.environ.get("MAZEBENCH_HOME", "~/.mazebench")).expanduser()
+    # 统一数据目录解析顺序：MAZEBENCH_DATA_HOME 优先于 MAZEBENCH_HOME，缺省回落 ~/.mazebench
+    custom = os.environ.get("MAZEBENCH_DATA_HOME") or os.environ.get("MAZEBENCH_HOME")
+    return Path(custom or "~/.mazebench").expanduser()
 
 
 def _state_file() -> Path:
@@ -421,6 +427,13 @@ def run_mcp(root: Path, flags: list[str]) -> int:
     """Run the local stdio MCP server adapter for Codex / Claude Desktop."""
     _require(_node_bin(), "Install Node.js (the MCP adapter runs on Node).")
     cmd = [_node_bin(), str(root / "scripts" / "maze-external-mcp.js"), *flags]
+    return subprocess.call(cmd, cwd=str(root))
+
+
+def run_pi_play(root: Path, raw_args: list[str]) -> int:
+    """透传原始参数启动隔离的本地 Pi Runner，避免 parse_args 破坏含 '=' 的参数值。"""
+    _require(_node_bin(), "Install Node.js (the Pi runner runs on Node).")
+    cmd = [_node_bin(), str(root / "scripts" / "maze-pi-runner.js"), *raw_args]
     return subprocess.call(cmd, cwd=str(root))
 
 
@@ -753,6 +766,15 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0].lower() in ("help", "-h", "--help"):
         print(USAGE)
         return 0
+
+    # pi-play / pi 直接透传原始 argv[1:]，绕开 parse_args 以保留 --flag=value 语义
+    if argv and argv[0].lower() in ("pi-play", "pi"):
+        try:
+            root = resolve_root()
+            return run_pi_play(root, argv[1:])
+        except CliError as error:
+            print(f"mazebench: {error}", file=sys.stderr)
+            return 1
 
     words, pairs, flags = parse_args(argv)
 
