@@ -23,6 +23,7 @@ function createRequestRouter({
   getLevelState,
   gamesDir,
   loadJson,
+  piRunnerManager = null,
   publicFileRoutes,
   readJsonBody,
   remote,
@@ -197,6 +198,115 @@ function createRequestRouter({
           });
         }
         return;
+      }
+
+      // 3. Runner Session (独立于 MCP controller 凭据，签发 run_ 前缀 token)
+      if (segments.length === 4 && segments[2] === "runner" && segments[3] === "session") {
+        if (request.method !== "POST") {
+          response.writeHead(405, { Allow: "POST" });
+          response.end();
+          return;
+        }
+        const payload = await readJsonBody(request);
+        try {
+          const nonce = payload.runner_bootstrap_nonce || payload.nonce;
+          const res = await externalPlay.handleRunnerSession(nonce, payload.runnerInfo || payload.clientInfo || {});
+          sendJson(response, 200, res);
+        } catch (err) {
+          sendJson(response, err.status || 500, {
+            error: err.message,
+            code: err.code || "INTERNAL_ERROR"
+          });
+        }
+        return;
+      }
+
+      // 3.5 Pi 托管 Runner 管理端点（未注入 piRunnerManager 时统一返回 503）
+      if (segments.length >= 4 && segments[2] === "pi") {
+        if (segments.length === 4 && segments[3] === "models") {
+          if (request.method !== "GET") {
+            response.writeHead(405, { Allow: "GET" });
+            response.end();
+            return;
+          }
+          if (!piRunnerManager) {
+            sendJson(response, 503, { error: "Pi runner manager is unavailable", code: "SERVICE_UNAVAILABLE" });
+            return;
+          }
+          try {
+            const res = await piRunnerManager.listModels({ refresh: url.searchParams.get("refresh") === "1" });
+            sendJson(response, 200, res);
+          } catch (err) {
+            sendJson(response, err.status || 500, { error: err.message, code: err.code || "INTERNAL_ERROR" });
+          }
+          return;
+        }
+
+        if (segments.length === 4 && segments[3] === "launch") {
+          if (request.method !== "POST") {
+            response.writeHead(405, { Allow: "POST" });
+            response.end();
+            return;
+          }
+          if (!piRunnerManager) {
+            sendJson(response, 503, { error: "Pi runner manager is unavailable", code: "SERVICE_UNAVAILABLE" });
+            return;
+          }
+          const payload = await readJsonBody(request);
+          try {
+            const res = await piRunnerManager.launch({
+              targetType: payload.target_type,
+              targetId: payload.target_id,
+              seats: payload.seats
+            });
+            sendJson(response, 201, res);
+          } catch (err) {
+            sendJson(response, err.status || 500, { error: err.message, code: err.code || "INTERNAL_ERROR" });
+          }
+          return;
+        }
+
+        if (segments.length === 4 && segments[3] === "runners") {
+          if (request.method !== "GET") {
+            response.writeHead(405, { Allow: "GET" });
+            response.end();
+            return;
+          }
+          if (!piRunnerManager) {
+            sendJson(response, 503, { error: "Pi runner manager is unavailable", code: "SERVICE_UNAVAILABLE" });
+            return;
+          }
+          try {
+            const res = piRunnerManager.getStatus({
+              runId: url.searchParams.get("run_id") || undefined,
+              groupId: url.searchParams.get("group_id") || undefined
+            });
+            sendJson(response, 200, res);
+          } catch (err) {
+            sendJson(response, err.status || 500, { error: err.message, code: err.code || "INTERNAL_ERROR" });
+          }
+          return;
+        }
+
+        if (segments.length === 6 && segments[3] === "runners" && segments[5] === "stop") {
+          if (request.method !== "POST") {
+            response.writeHead(405, { Allow: "POST" });
+            response.end();
+            return;
+          }
+          if (!piRunnerManager) {
+            sendJson(response, 503, { error: "Pi runner manager is unavailable", code: "SERVICE_UNAVAILABLE" });
+            return;
+          }
+          await readJsonBody(request);
+          try {
+            const res = await piRunnerManager.stopRunner(decodeURIComponent(segments[4]));
+            sendJson(response, 200, res);
+          } catch (err) {
+            sendJson(response, err.status || 500, { error: err.message, code: err.code || "INTERNAL_ERROR" });
+          }
+          return;
+        }
       }
 
       // 4. MCP Proxy
@@ -453,12 +563,11 @@ function createRequestRouter({
         if (request.method === "POST") {
           const payload = await readJsonBody(request);
           try {
+            const limitOptions = extractExclusiveLimitOptions(payload);
             const group = await externalPlay.createGroup({
               mode: payload.mode,
               count: payload.count,
-              maxActions: payload.max_actions !== undefined ? payload.max_actions : undefined,
-              durationMs: payload.max_actions === undefined && payload.duration_ms !== undefined ? payload.duration_ms : undefined,
-              winThreshold: payload.win_threshold !== undefined ? payload.win_threshold : undefined
+              ...limitOptions
             });
             sendJson(response, 201, group);
           } catch (err) {
@@ -512,7 +621,9 @@ function createRequestRouter({
             status: r.status,
             started_at: r.startedAt,
             max_actions: r.maxActions,
-            ...(r.maxActions ? {} : { deadline_at: r.deadlineAt, duration_ms: r.durationMs }),
+            max_tokens: r.maxTokens,
+            token_usage: r.getTokenUsageSummary(),
+            ...(r.durationMs ? { deadline_at: r.deadlineAt, duration_ms: r.durationMs } : {}),
             ...(r.winThreshold ? { win_threshold: r.winThreshold } : {}),
             manifest: r.manifest
           }));
@@ -522,11 +633,8 @@ function createRequestRouter({
         if (request.method === "POST") {
           const payload = await readJsonBody(request);
           try {
-            const run = await externalPlay.createRun({
-              maxActions: payload.max_actions !== undefined ? payload.max_actions : undefined,
-              durationMs: payload.max_actions === undefined && payload.duration_ms !== undefined ? payload.duration_ms : undefined,
-              winThreshold: payload.win_threshold !== undefined ? payload.win_threshold : undefined
-            });
+            const limitOptions = extractExclusiveLimitOptions(payload);
+            const run = await externalPlay.createRun(limitOptions);
             sendJson(response, 201, { run_id: run.runId, status: run.status });
           } catch (err) {
             sendJson(response, err.status || 500, { error: err.message, code: err.code || "INTERNAL_ERROR" });
@@ -598,6 +706,52 @@ function createRequestRouter({
           return;
         }
 
+        // Runner 鉴权端点：必须挂载在 viewer-token 校验之前，使用独立 runner_token
+        // GET /api/external-play/runs/:runId/token-budget
+        if (segments.length === 5 && segments[4] === "token-budget") {
+          if (request.method !== "GET") {
+            response.writeHead(405, { Allow: "GET" });
+            response.end();
+            return;
+          }
+          const runnerInfo = externalPlay.validateRunnerToken(request.headers.authorization);
+          if (!runnerInfo) {
+            sendJson(response, 401, { error: "Unauthorized runner token", code: "UNAUTHORIZED" });
+            return;
+          }
+          try {
+            const budget = externalPlay.getTokenBudget(runId);
+            externalPlay.renewRunnerToken(runnerInfo);
+            sendJson(response, 200, budget);
+          } catch (err) {
+            sendJson(response, err.status || 500, { error: err.message, code: err.code || "INTERNAL_ERROR" });
+          }
+          return;
+        }
+
+        // POST /api/external-play/runs/:runId/token-usage
+        if (segments.length === 5 && segments[4] === "token-usage") {
+          if (request.method !== "POST") {
+            response.writeHead(405, { Allow: "POST" });
+            response.end();
+            return;
+          }
+          const runnerInfo = externalPlay.validateRunnerToken(request.headers.authorization);
+          if (!runnerInfo) {
+            sendJson(response, 401, { error: "Unauthorized runner token", code: "UNAUTHORIZED" });
+            return;
+          }
+          const payload = await readJsonBody(request);
+          try {
+            const res = await externalPlay.recordTokenUsage(runId, payload, { runnerId: runnerInfo.runnerId });
+            externalPlay.renewRunnerToken(runnerInfo);
+            sendJson(response, 200, res);
+          } catch (err) {
+            sendJson(response, err.status || 500, { error: err.message, code: err.code || "INTERNAL_ERROR" });
+          }
+          return;
+        }
+
         // Helper for viewer auth
         const authHeader = request.headers.authorization || "";
         const tokenMatch = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -626,7 +780,9 @@ function createRequestRouter({
             status: run.status,
             started_at: run.startedAt,
             max_actions: run.maxActions,
-            ...(run.maxActions ? {} : { deadline_at: run.deadlineAt, duration_ms: run.durationMs }),
+            max_tokens: run.maxTokens,
+            token_usage: run.getTokenUsageSummary(),
+            ...(run.durationMs ? { deadline_at: run.deadlineAt, duration_ms: run.durationMs } : {}),
             ...(run.winThreshold ? { win_threshold: run.winThreshold } : {}),
             model_name: run.modelName,
             harness_name: run.harnessName,
@@ -732,6 +888,11 @@ function createRequestRouter({
             else if (rec.type === "action_rejected") event = {
               event_id: rec.event_id, type: "action_rejected", action_seq: entry.actionSeq,
               tool: rec.tool, error: rec.error_payload.message
+            };
+            else if (rec.type === "token_usage") event = {
+              event_id: rec.event_id, type: "token_usage",
+              max_tokens: run.maxTokens || null,
+              token_usage: rec.token_usage
             };
             else if (rec.type === "run_finalized" || rec.type === "run_failed") event = {
               event_id: rec.ended_event_id, type: "ended", action_seq: entry.actionSeq,
@@ -1790,6 +1951,27 @@ function createRequestRouter({
 
   return {
     handleRequest
+  };
+}
+
+// HTTP 层严格校验三种限制模式互斥，禁止静默吞掉多传字段
+function extractExclusiveLimitOptions(payload = {}) {
+  const provided = [];
+  if (payload.max_actions !== undefined) provided.push("max_actions");
+  if (payload.duration_ms !== undefined) provided.push("duration_ms");
+  if (payload.max_tokens !== undefined) provided.push("max_tokens");
+  if (provided.length > 1) {
+    throw {
+      status: 400,
+      code: "INVALID_ARGUMENT",
+      message: `Only one limit mode may be specified at a time (got: ${provided.join(", ")})`
+    };
+  }
+  return {
+    maxActions: payload.max_actions !== undefined ? payload.max_actions : undefined,
+    durationMs: payload.duration_ms !== undefined ? payload.duration_ms : undefined,
+    maxTokens: payload.max_tokens !== undefined ? payload.max_tokens : undefined,
+    winThreshold: payload.win_threshold !== undefined ? payload.win_threshold : undefined
   };
 }
 

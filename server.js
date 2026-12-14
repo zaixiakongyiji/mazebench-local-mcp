@@ -6,12 +6,9 @@ const { browserHostForBind } = require("./server/network");
 
 const server = http.createServer(createRequestHandler());
 
-function handleShutdown() {
-  if (externalPlay) {
-    try {
-      externalPlay.shutdown();
-    } catch (_e) {}
-  }
+let shutdownStarted = false;
+
+function clearStateFileSync() {
   if (process.env.MAZEBENCH_STATE_FILE) {
     try {
       if (fs.existsSync(process.env.MAZEBENCH_STATE_FILE)) {
@@ -22,6 +19,31 @@ function handleShutdown() {
       }
     } catch (_e) {}
   }
+}
+
+function handleShutdown() {
+  if (externalPlay) {
+    try {
+      externalPlay.shutdown();
+    } catch (_e) {}
+  }
+  clearStateFileSync();
+}
+
+// SIGINT/SIGTERM 先异步等待生命周期清理（含托管 Pi Runner 停机与临时凭据回收）再退出
+async function handleShutdownAsync() {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  if (externalPlay) {
+    try {
+      if (typeof externalPlay.shutdownAsync === "function") {
+        await externalPlay.shutdownAsync();
+      } else {
+        externalPlay.shutdown();
+      }
+    } catch (_e) {}
+  }
+  clearStateFileSync();
 }
 
 async function startServer() {
@@ -81,8 +103,14 @@ async function startServer() {
 
   for (const signal of ["SIGINT", "SIGTERM"]) {
     process.on(signal, () => {
-      handleShutdown();
-      process.exit(0);
+      handleShutdownAsync()
+        .catch(() => {})
+        .finally(() => {
+          try {
+            server.close();
+          } catch (_e) {}
+          process.exit(0);
+        });
     });
   }
   process.on("exit", handleShutdown);

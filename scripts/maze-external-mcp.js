@@ -246,6 +246,32 @@ function parseToolResultPayload(result) {
   }
 }
 
+// 统一透传三态预算与费用字段（步数 / Token / 时长）
+function buildBudgetPassthrough(data = {}) {
+  return {
+    ...(data.max_actions ? {
+      max_actions: data.max_actions,
+      actions_remaining: data.actions_remaining
+    } : {}),
+    ...(data.max_tokens ? {
+      max_tokens: data.max_tokens,
+      tokens_used: data.tokens_used,
+      tokens_remaining: data.tokens_remaining
+    } : {}),
+    ...(!data.max_tokens && data.tokens_used !== undefined ? {
+      tokens_used: data.tokens_used
+    } : {}),
+    ...(data.estimated_cost_usd !== undefined && data.estimated_cost_usd !== null ? {
+      estimated_cost_usd: data.estimated_cost_usd
+    } : {}),
+    ...(data.duration_ms ? {
+      duration_ms: data.duration_ms,
+      deadline_at: data.deadline_at,
+      time_remaining_ms: data.time_remaining_ms
+    } : {})
+  };
+}
+
 class StdioMcpAdapter {
   constructor() {
     if (process.env.MAZEBENCH_LOCAL_MCP_TOKEN) {
@@ -688,15 +714,7 @@ class StdioMcpAdapter {
               game_won: Boolean(proxyRes.game_won),
               ended: Boolean(proxyRes.ended),
               ...(proxyRes.outcome ? { outcome: proxyRes.outcome } : {}),
-              ...(proxyRes.max_actions ? {
-                max_actions: proxyRes.max_actions,
-                actions_remaining: proxyRes.actions_remaining
-              } : {}),
-              ...(proxyRes.duration_ms ? {
-                duration_ms: proxyRes.duration_ms,
-                deadline_at: proxyRes.deadline_at,
-                time_remaining_ms: proxyRes.time_remaining_ms
-              } : {}),
+              ...buildBudgetPassthrough(proxyRes),
               message: "MazeBench session armed and ready"
             })
           }
@@ -914,6 +932,7 @@ class StdioMcpAdapter {
           const includeIntermediate = toolArgs.include_intermediate_observations === true;
           const steps = [];
           let finalObservation = null;
+          let lastStepPayload = null;
           let ended = false;
           let stopReason = null;
 
@@ -946,6 +965,7 @@ class StdioMcpAdapter {
             ensureCurrent();
             const stepResult = stepResponse?.result || stepResponse;
             const payload = parseToolResultPayload(stepResult);
+            lastStepPayload = payload;
             finalObservation = payload.observation || finalObservation;
             const playerDead = Boolean(payload.player_dead || payload.observation?.player_dead);
             ended = Boolean(payload.ended);
@@ -958,12 +978,13 @@ class StdioMcpAdapter {
               ended,
               ...(includeIntermediate ? { observation: payload.observation || null } : {})
             });
-            if (stepResult?.isError) {
-              stopReason = payload.error || "action_error";
+            // 优先识别 ended: true（含 token_limit 拒绝步 isError: true），确保 stop_reason 归类准确
+            if (ended) {
+              stopReason = payload.outcome || (stepResult?.isError ? "token_limit" : "action_limit");
               break;
             }
-            if (ended) {
-              stopReason = payload.outcome || "action_limit";
+            if (stepResult?.isError) {
+              stopReason = payload.error || "action_error";
               break;
             }
             if (playerDead) {
@@ -991,7 +1012,15 @@ class StdioMcpAdapter {
                   stop_reason: stopReason,
                   steps,
                   final_observation: finalObservation,
-                  ended
+                  ended,
+                  ...(lastStepPayload?.max_tokens ? {
+                    max_tokens: lastStepPayload.max_tokens,
+                    tokens_used: lastStepPayload.tokens_used,
+                    tokens_remaining: lastStepPayload.tokens_remaining
+                  } : {}),
+                  ...(lastStepPayload?.estimated_cost_usd !== undefined && lastStepPayload?.estimated_cost_usd !== null ? {
+                    estimated_cost_usd: lastStepPayload.estimated_cost_usd
+                  } : {})
                 })
               }],
               isError: false
@@ -1120,15 +1149,7 @@ class StdioMcpAdapter {
                       game_won: Boolean(reqData.game_won),
                       ended: Boolean(reqData.ended),
                       ...(reqData.outcome ? { outcome: reqData.outcome } : {}),
-                      ...(reqData.max_actions ? {
-                        max_actions: reqData.max_actions,
-                        actions_remaining: reqData.actions_remaining
-                      } : {}),
-                      ...(reqData.duration_ms ? {
-                        duration_ms: reqData.duration_ms,
-                        deadline_at: reqData.deadline_at,
-                        time_remaining_ms: reqData.time_remaining_ms
-                      } : {}),
+                      ...buildBudgetPassthrough(reqData),
                       message: "MazeBench run resumed and lease attached successfully"
                     })
                   }

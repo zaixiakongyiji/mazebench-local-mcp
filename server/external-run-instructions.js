@@ -23,10 +23,25 @@ function normalizeModelName(value, { required = false } = {}) {
   return normalized;
 }
 
+function formatTokenBudgetLabel(maxTokens) {
+  const n = Number(maxTokens);
+  if (!Number.isFinite(n) || n <= 0) return String(maxTokens);
+  if (n >= 1_000_000_000 && n % 1_000_000_000 === 0) return `${n / 1_000_000_000}B`;
+  if (n >= 1_000_000 && n % 1_000_000 === 0) return `${n / 1_000_000}M`;
+  if (n >= 1_000 && n % 1_000 === 0) return `${n / 1_000}K`;
+  return n.toLocaleString("en-US");
+}
+
 function buildRunInstructions(run) {
-  const budget = run.maxActions
-    ? `You have at most ${run.maxActions} game actions.`
-    : `This run ends at its server-enforced deadline after ${Math.round(Number(run.durationMs || 0) / 1000)} seconds.`;
+  // 显式三态预算说明：步数限制 / Token 限制 / 时长限制
+  let budget;
+  if (run.maxActions) {
+    budget = `You have at most ${run.maxActions} game actions.`;
+  } else if (run.maxTokens) {
+    budget = `You have a total token budget of ${Number(run.maxTokens).toLocaleString("en-US")} tokens (${formatTokenBudgetLabel(run.maxTokens)}, counting input, cached input, cache write, output, and reasoning tokens). This run ends with outcome=token_limit once the token budget is exhausted.`;
+  } else {
+    budget = `This run ends at its server-enforced deadline after ${Math.round(Number(run.durationMs || 0) / 1000)} seconds.`;
+  }
 
   return `You are controlling an authoritative MazeBench 3D grid game through the configured MCP server.
 Use only the MazeBench game tools to change game state. The start call has already claimed this run; do not call start again. To resume an existing session across connections, call resume({ run_id }) and wait for user approval.

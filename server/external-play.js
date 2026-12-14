@@ -39,7 +39,24 @@ const LEASE_TTL_MS = 30000;
 const HEARTBEAT_INTERVAL_MS = 10000;
 const PROJECTION_WAIT_TIMEOUT_MS = 500;
 const CONTROLLER_TOKEN_TTL_MS = 24 * 3600 * 1000; // 24 hours
+const RUNNER_TOKEN_TTL_MS = 24 * 3600 * 1000; // 24 hours
 const VIEWER_TOKEN_TTL_MS = 2 * 3600 * 1000; // 2 hours
+const DEFAULT_MAX_TOKENS = 200_000_000;
+const MIN_MAX_TOKENS = 1000;
+const MAX_MAX_TOKENS = 10_000_000_000;
+const VALID_PRICING_SOURCES = new Set(["provider", "override", "catalog", "local_free", "unavailable"]);
+const VALID_TOKEN_EVENT_KINDS = new Set(["turn", "compaction", "budget_exhausted"]);
+const API_PRICING_KEYS = ["model", "provider", "input", "output", "cache_read", "cache_write"];
+const API_PRICING_KEY_SET = new Set(API_PRICING_KEYS);
+const TOKEN_DELTA_KEY_SET = new Set([
+  "input_tokens",
+  "cached_input_tokens",
+  "cache_write_tokens",
+  "output_tokens",
+  "reasoning_tokens",
+  "total_tokens",
+  "turn_cost_usd"
+]);
 const RESUME_REQUEST_RETENTION_MS = 60 * 60 * 1000; // 1 hour
 const MAX_RESUME_REQUESTS = 500;
 const MAX_CLAIM_HISTORY = 1000;
@@ -52,6 +69,221 @@ function timingSafeEqualString(left, right) {
   const rightBuf = Buffer.from(right, "utf8");
   if (leftBuf.length !== rightBuf.length) return false;
   return crypto.timingSafeEqual(leftBuf, rightBuf);
+}
+
+// 构造空的 Token 与费用累计账本
+function createEmptyTokenUsage() {
+  return {
+    total_tokens: 0,
+    input_tokens: 0,
+    cached_input_tokens: 0,
+    cache_write_tokens: 0,
+    output_tokens: 0,
+    reasoning_tokens: 0,
+    turns: 0,
+    compactions: 0,
+    zero_usage_turns: 0,
+    consecutive_zero_usage_turns: 0,
+    zero_usage_warning: false,
+    estimated_cost_usd: null,
+    pricing_source: "unavailable",
+    api_pricing: null
+  };
+}
+
+function cloneTokenUsage(usage) {
+  if (!usage) return createEmptyTokenUsage();
+  return {
+    total_tokens: Number(usage.total_tokens) || 0,
+    input_tokens: Number(usage.input_tokens) || 0,
+    cached_input_tokens: Number(usage.cached_input_tokens) || 0,
+    cache_write_tokens: Number(usage.cache_write_tokens) || 0,
+    output_tokens: Number(usage.output_tokens) || 0,
+    reasoning_tokens: Number(usage.reasoning_tokens) || 0,
+    turns: Number(usage.turns) || 0,
+    compactions: Number(usage.compactions) || 0,
+    zero_usage_turns: Number(usage.zero_usage_turns) || 0,
+    consecutive_zero_usage_turns: Number(usage.consecutive_zero_usage_turns) || 0,
+    zero_usage_warning: Boolean(usage.zero_usage_warning),
+    estimated_cost_usd: usage.estimated_cost_usd === null || usage.estimated_cost_usd === undefined
+      ? null
+      : Number(usage.estimated_cost_usd),
+    pricing_source: VALID_PRICING_SOURCES.has(usage.pricing_source) ? usage.pricing_source : "unavailable",
+    api_pricing: usage.api_pricing ? { ...usage.api_pricing } : null
+  };
+}
+
+function validateNonNegativeTokenInt(value, fieldName) {
+  if (value === undefined) return 0;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw { status: 400, code: "INVALID_ARGUMENT", message: `${fieldName} must be a non-negative integer` };
+  }
+  return value;
+}
+
+// 严格校验并清洗 Token 上报载荷，禁止多余键或非法数值进入 WAL
+function normalizeTokenUsagePayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw { status: 400, code: "INVALID_ARGUMENT", message: "Token usage payload must be a JSON object" };
+  }
+
+  if (typeof payload.operation_id !== "string" || !payload.operation_id.trim() || payload.operation_id.trim().length > 128) {
+    throw { status: 400, code: "INVALID_ARGUMENT", message: "operation_id must be a non-empty string of at most 128 characters" };
+  }
+  const operationId = payload.operation_id.trim();
+  if (/[\u0000-\u001f\u007f]/.test(operationId)) {
+    throw { status: 400, code: "INVALID_ARGUMENT", message: "operation_id must not contain control characters" };
+  }
+
+  if (typeof payload.event_kind !== "string" || !VALID_TOKEN_EVENT_KINDS.has(payload.event_kind)) {
+    throw { status: 400, code: "INVALID_ARGUMENT", message: "event_kind must be one of turn, compaction, budget_exhausted" };
+  }
+  const eventKind = payload.event_kind;
+
+  if (!payload.delta || typeof payload.delta !== "object" || Array.isArray(payload.delta)) {
+    throw { status: 400, code: "INVALID_ARGUMENT", message: "delta must be an object" };
+  }
+  for (const key of Object.keys(payload.delta)) {
+    if (!TOKEN_DELTA_KEY_SET.has(key)) {
+      throw { status: 400, code: "INVALID_ARGUMENT", message: `Unknown field in delta: ${key}` };
+    }
+  }
+
+  const inputTokens = validateNonNegativeTokenInt(payload.delta.input_tokens, "delta.input_tokens");
+  const cachedInputTokens = validateNonNegativeTokenInt(payload.delta.cached_input_tokens, "delta.cached_input_tokens");
+  const cacheWriteTokens = validateNonNegativeTokenInt(payload.delta.cache_write_tokens, "delta.cache_write_tokens");
+  const outputTokens = validateNonNegativeTokenInt(payload.delta.output_tokens, "delta.output_tokens");
+  const reasoningTokens = validateNonNegativeTokenInt(payload.delta.reasoning_tokens, "delta.reasoning_tokens");
+  const rawTotalTokens = validateNonNegativeTokenInt(payload.delta.total_tokens, "delta.total_tokens");
+  // total_tokens 优先取上报正值；为 0/缺失时回退全量分项之和（output 已含 reasoning，不重复相加）
+  const totalTokens = rawTotalTokens > 0
+    ? rawTotalTokens
+    : (inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens);
+
+  let turnCostUsd = null;
+  if (payload.delta.turn_cost_usd !== undefined && payload.delta.turn_cost_usd !== null) {
+    if (typeof payload.delta.turn_cost_usd !== "number" || !Number.isFinite(payload.delta.turn_cost_usd) || payload.delta.turn_cost_usd < 0) {
+      throw { status: 400, code: "INVALID_ARGUMENT", message: "delta.turn_cost_usd must be a non-negative finite number or null" };
+    }
+    turnCostUsd = payload.delta.turn_cost_usd;
+  }
+
+  const pricingSource = payload.pricing_source === undefined || payload.pricing_source === null
+    ? "unavailable"
+    : payload.pricing_source;
+  if (typeof pricingSource !== "string" || !VALID_PRICING_SOURCES.has(pricingSource)) {
+    throw { status: 400, code: "INVALID_ARGUMENT", message: "Invalid pricing_source" };
+  }
+
+  let apiPricing = null;
+  if (payload.api_pricing !== undefined && payload.api_pricing !== null) {
+    if (typeof payload.api_pricing !== "object" || Array.isArray(payload.api_pricing)) {
+      throw { status: 400, code: "INVALID_ARGUMENT", message: "api_pricing must be an object or null" };
+    }
+    const keys = Object.keys(payload.api_pricing);
+    for (const key of keys) {
+      if (!API_PRICING_KEY_SET.has(key)) {
+        throw { status: 400, code: "INVALID_ARGUMENT", message: `Unexpected field in api_pricing: ${key}` };
+      }
+    }
+    for (const reqKey of API_PRICING_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(payload.api_pricing, reqKey)) {
+        throw { status: 400, code: "INVALID_ARGUMENT", message: `Missing required field in api_pricing: ${reqKey}` };
+      }
+    }
+    const model = payload.api_pricing.model;
+    const provider = payload.api_pricing.provider;
+    if (typeof model !== "string" || !model.trim() || model.length > 256) {
+      throw { status: 400, code: "INVALID_ARGUMENT", message: "api_pricing.model must be a non-empty string" };
+    }
+    if (typeof provider !== "string" || !provider.trim() || provider.length > 128) {
+      throw { status: 400, code: "INVALID_ARGUMENT", message: "api_pricing.provider must be a non-empty string" };
+    }
+    for (const rateKey of ["input", "output", "cache_read", "cache_write"]) {
+      const rate = payload.api_pricing[rateKey];
+      if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 0) {
+        throw { status: 400, code: "INVALID_ARGUMENT", message: `api_pricing.${rateKey} must be a non-negative finite number` };
+      }
+    }
+    apiPricing = {
+      model: model.trim(),
+      provider: provider.trim(),
+      input: payload.api_pricing.input,
+      output: payload.api_pricing.output,
+      cache_read: payload.api_pricing.cache_read,
+      cache_write: payload.api_pricing.cache_write
+    };
+  }
+
+  if (payload.budget_exhausted !== undefined && typeof payload.budget_exhausted !== "boolean") {
+    throw { status: 400, code: "INVALID_ARGUMENT", message: "budget_exhausted must be a boolean" };
+  }
+  const budgetExhausted = payload.budget_exhausted === true;
+
+  let exhaustedReason = null;
+  if (payload.exhausted_reason !== undefined && payload.exhausted_reason !== null) {
+    if (typeof payload.exhausted_reason !== "string" || payload.exhausted_reason.length > 256) {
+      throw { status: 400, code: "INVALID_ARGUMENT", message: "exhausted_reason must be a string of at most 256 characters or null" };
+    }
+    exhaustedReason = payload.exhausted_reason;
+  }
+
+  return {
+    operation_id: operationId,
+    event_kind: eventKind,
+    delta: {
+      input_tokens: inputTokens,
+      cached_input_tokens: cachedInputTokens,
+      cache_write_tokens: cacheWriteTokens,
+      output_tokens: outputTokens,
+      reasoning_tokens: reasoningTokens,
+      total_tokens: totalTokens,
+      turn_cost_usd: turnCostUsd
+    },
+    pricing_source: pricingSource,
+    api_pricing: apiPricing,
+    budget_exhausted: budgetExhausted,
+    exhausted_reason: exhaustedReason
+  };
+}
+
+// 累加单轮 Token 与费用，保留有效定价并对连续 0-usage 正常轮告警
+function applyTokenUsageDelta(currentSummary, normalized) {
+  const next = cloneTokenUsage(currentSummary);
+  const d = normalized.delta;
+  next.input_tokens += d.input_tokens;
+  next.cached_input_tokens += d.cached_input_tokens;
+  next.cache_write_tokens += d.cache_write_tokens;
+  next.output_tokens += d.output_tokens;
+  next.reasoning_tokens += d.reasoning_tokens;
+  next.total_tokens += d.total_tokens;
+
+  if (normalized.event_kind === "turn") {
+    next.turns += 1;
+    if (d.total_tokens === 0) {
+      next.zero_usage_turns += 1;
+      next.consecutive_zero_usage_turns += 1;
+    } else {
+      next.consecutive_zero_usage_turns = 0;
+    }
+    next.zero_usage_warning = next.consecutive_zero_usage_turns >= 3;
+  } else if (normalized.event_kind === "compaction") {
+    next.compactions += 1;
+  }
+
+  if (d.turn_cost_usd !== null) {
+    const prev = next.estimated_cost_usd === null ? 0 : next.estimated_cost_usd;
+    next.estimated_cost_usd = Math.round((prev + d.turn_cost_usd) * 1e9) / 1e9;
+  }
+
+  if (normalized.pricing_source !== "unavailable") {
+    next.pricing_source = normalized.pricing_source;
+    if (normalized.api_pricing) {
+      next.api_pricing = { ...normalized.api_pricing };
+    }
+  }
+
+  return next;
 }
 
 function resolveExternalRunDir(runsDir, runId) {
@@ -187,6 +419,7 @@ class ExternalPlayService {
     this.worldBundleProvider = options.worldBundleProvider || null;
 
     this.serviceState = "INITIALIZING";
+    this._shutdownDone = false;
     this.instanceId = options.instanceId || `srv-${crypto.randomUUID()}`;
     this.activeRunId = null;
     this.activeGroupId = null;
@@ -197,12 +430,16 @@ class ExternalPlayService {
     this.claimHistory = new Map();
 
     this.controllerTokens = new Map(); // token -> { instanceId, controllerId, declaredCli, createdAt }
+    this.runnerTokens = new Map(); // token -> { instanceId, runnerId, runnerName, createdAt, renewedAt }
     this.viewerKey = null;
 
     this.mcpBootstrapNonce = crypto.randomBytes(32).toString("hex");
+    this.runnerBootstrapNonce = crypto.randomBytes(32).toString("hex");
 
     this.admissionMutex = new AsyncMutex();
     this.credentialMutex = new AsyncMutex();
+    this._lifecycleListeners = new Set();
+    this._shutdownDone = false;
 
     // Map of runId -> RunInstance
     this.runs = new Map();
@@ -231,6 +468,7 @@ class ExternalPlayService {
     this.viewerKeyPath = path.join(this.dataHome, "viewer-signing.key");
 
     this.serviceState = "INITIALIZING";
+    this._shutdownDone = false;
 
     // 1. Assert isolations
     fs.mkdirSync(this.runsDir, { recursive: true });
@@ -272,6 +510,7 @@ class ExternalPlayService {
     this._cleanupTimer = setInterval(() => {
       this._cleanExpiredResumeRequests();
       this._cleanExpiredControllerTokens();
+      this._cleanExpiredRunnerTokens();
     }, CLEANUP_INTERVAL_MS);
     if (this._cleanupTimer.unref) this._cleanupTimer.unref();
 
@@ -344,6 +583,7 @@ class ExternalPlayService {
       active_group_id: this.activeGroupId,
       claimable_run_count: this.claimableRunIds.length,
       mcp_bootstrap_nonce: this.mcpBootstrapNonce,
+      runner_bootstrap_nonce: this.runnerBootstrapNonce,
       started_at: new Date().toISOString()
     };
 
@@ -470,10 +710,23 @@ class ExternalPlayService {
     fs.mkdirSync(runDir, { recursive: true });
     fs.mkdirSync(path.join(runDir, "blobs"), { recursive: true });
 
-    const usesLegacyDuration = options.durationMs !== undefined && options.maxActions === undefined;
-    const durationMs = usesLegacyDuration ? options.durationMs : null;
-    const maxActions = usesLegacyDuration ? null : (options.maxActions || this.defaultMaxActions);
+    // 显式三态预算解析：maxTokens / maxActions / durationMs
+    let maxActions = null;
+    let durationMs = null;
+    let maxTokens = null;
+    if (options.maxTokens !== undefined && options.maxTokens !== null) {
+      maxTokens = options.maxTokens;
+    } else if (options.maxActions !== undefined && options.maxActions !== null) {
+      maxActions = options.maxActions;
+    } else if (options.durationMs !== undefined && options.durationMs !== null) {
+      durationMs = options.durationMs;
+    } else {
+      maxActions = this.defaultMaxActions;
+    }
     const winThreshold = options.winThreshold || null;
+    const limitFields = maxTokens
+      ? { max_tokens: maxTokens }
+      : (maxActions ? { max_actions: maxActions } : { duration_ms: durationMs });
 
     // Freeze world bundle at armed time
     const rawBundle = options.frozenWorldBundle || (this.worldBundleProvider ? this.worldBundleProvider() : { worldRevision: "0".repeat(64) });
@@ -491,7 +744,7 @@ class ExternalPlayService {
       execution_class: "external",
       benchmark_eligible: false,
       created_at: new Date().toISOString(),
-      ...(maxActions ? { max_actions: maxActions } : { duration_ms: durationMs }),
+      ...limitFields,
       ...(winThreshold ? { win_threshold: winThreshold } : {}),
       ...(options.groupId ? {
         group_id: options.groupId,
@@ -532,6 +785,7 @@ class ExternalPlayService {
       baseViewerState,
       durationMs,
       maxActions,
+      maxTokens,
       winThreshold,
       modelName: null,
       harnessName: null
@@ -548,7 +802,7 @@ class ExternalPlayService {
       manifest_digest: manifestDigest,
       world_bundle_digest: worldDigest,
       base_viewer_state_digest: baseViewerStateHash,
-      ...(maxActions ? { max_actions: maxActions } : { duration_ms: durationMs }),
+      ...limitFields,
       ...(winThreshold ? { win_threshold: winThreshold } : {})
     };
 
@@ -687,6 +941,127 @@ class ExternalPlayService {
     }
   }
 
+  // 独立 Runner 认证：先校验参数与 nonce 再轮转 runner_bootstrap_nonce，严禁与 controller token 混用
+  async handleRunnerSession(nonce, runnerInfo = {}) {
+    if (!nonce || !timingSafeEqualString(String(nonce), this.runnerBootstrapNonce)) {
+      throw { status: 403, code: "FORBIDDEN", message: "Invalid runner bootstrap nonce" };
+    }
+
+    return await this.credentialMutex.withLock(async () => {
+      if (!nonce || !timingSafeEqualString(String(nonce), this.runnerBootstrapNonce)) {
+        throw { status: 403, code: "FORBIDDEN", message: "Invalid runner bootstrap nonce" };
+      }
+
+      const rawName = runnerInfo && typeof runnerInfo === "object" ? runnerInfo.name : undefined;
+      if (rawName !== undefined && rawName !== null && typeof rawName !== "string") {
+        throw { status: 400, code: "INVALID_ARGUMENT", message: "Runner name must be a string" };
+      }
+      const runnerName = typeof rawName === "string" && rawName.trim() ? rawName.trim() : "pi-runner";
+      if (runnerName.length > 128 || /[\u0000-\u001f\u007f]/.test(runnerName)) {
+        throw { status: 400, code: "INVALID_ARGUMENT", message: "Runner name must be at most 128 characters without control characters" };
+      }
+
+      this._cleanExpiredRunnerTokens();
+      this.runnerBootstrapNonce = crypto.randomBytes(32).toString("hex");
+      this._writeServerJson();
+
+      const runnerId = `${runnerName.slice(0, 80)}-${crypto.randomUUID().slice(0, 8)}`;
+      const token = `run_${crypto.randomBytes(32).toString("hex")}`;
+      this.runnerTokens.set(token, {
+        instanceId: this.instanceId,
+        runnerId,
+        runnerName,
+        createdAt: Date.now()
+      });
+
+      return {
+        runner_token: token,
+        runner_id: runnerId,
+        instance_id: this.instanceId
+      };
+    });
+  }
+
+  validateRunnerToken(authHeader) {
+    if (!authHeader || typeof authHeader !== "string") return null;
+    const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+    if (!token.startsWith("run_")) return null;
+    const info = this.runnerTokens.get(token);
+    if (!info) return null;
+    if (info.instanceId !== this.instanceId) return null;
+    if (Date.now() - (info.renewedAt || info.createdAt) > RUNNER_TOKEN_TTL_MS) {
+      this.runnerTokens.delete(token);
+      return null;
+    }
+    return { ...info, token };
+  }
+
+  renewRunnerToken(runnerInfo) {
+    if (!runnerInfo?.token) return;
+    const valid = this.validateRunnerToken(`Bearer ${runnerInfo.token}`);
+    if (!valid || valid.runnerId !== runnerInfo.runnerId) return;
+    this.runnerTokens.get(runnerInfo.token).renewedAt = Date.now();
+  }
+
+  _cleanExpiredRunnerTokens() {
+    const now = Date.now();
+    for (const [token, info] of this.runnerTokens.entries()) {
+      if (info.instanceId !== this.instanceId || now - (info.renewedAt || info.createdAt) > RUNNER_TOKEN_TTL_MS) {
+        this.runnerTokens.delete(token);
+      }
+    }
+  }
+
+  registerLifecycleListener(listener) {
+    if (typeof listener !== "function") {
+      throw new TypeError("Lifecycle listener must be a function");
+    }
+    this._lifecycleListeners.add(listener);
+    return () => {
+      this._lifecycleListeners.delete(listener);
+    };
+  }
+
+  async _notifyLifecycle(event) {
+    for (const listener of Array.from(this._lifecycleListeners)) {
+      try {
+        await listener(event);
+      } catch (err) {
+        console.warn(`[ExternalPlayService] Lifecycle listener error (${event?.type || "unknown"}):`, err);
+      }
+    }
+  }
+
+  _notifyLifecycleSync(event) {
+    for (const listener of Array.from(this._lifecycleListeners)) {
+      try {
+        listener(event);
+      } catch (err) {
+        console.warn(`[ExternalPlayService] Lifecycle listener error (${event?.type || "unknown"}):`, err);
+      }
+    }
+  }
+
+  getTokenBudget(runId) {
+    const run = this.getRun(runId);
+    if (!run || run._deleted) {
+      throw { status: 404, code: "NOT_FOUND", message: `Run not found: ${runId}` };
+    }
+    return run.getTokenBudget();
+  }
+
+  async recordTokenUsage(runId, payload, { runnerId = "internal-pi-runner" } = {}) {
+    const normalized = normalizeTokenUsagePayload(payload);
+    const effectiveRunnerId = typeof runnerId === "string" && runnerId.trim()
+      ? runnerId.trim().slice(0, 128)
+      : "internal-pi-runner";
+    const run = this.getRun(runId);
+    if (!run || run._deleted) {
+      throw { status: 404, code: "NOT_FOUND", message: `Run not found: ${runId}` };
+    }
+    return await run.recordTokenUsage(normalized, effectiveRunnerId);
+  }
+
   validateViewerToken(token, runId) {
     if (!token) return false;
     const cleanToken = token.replace(/^Bearer\s+/i, "").trim();
@@ -709,6 +1084,18 @@ class ExternalPlayService {
   }
 
   _normalizeRunOptions(options = {}) {
+    let maxTokens;
+    if (options.maxTokens !== undefined) {
+      // maxTokens 严格禁止与 maxActions 或 durationMs 混用
+      if (options.maxActions !== undefined || options.durationMs !== undefined) {
+        throw { status: 400, code: "INVALID_ARGUMENT", message: "max_tokens cannot be combined with max_actions or duration_ms" };
+      }
+      if (!Number.isSafeInteger(options.maxTokens) || options.maxTokens < MIN_MAX_TOKENS || options.maxTokens > MAX_MAX_TOKENS) {
+        throw { status: 400, code: "INVALID_ARGUMENT", message: `max_tokens must be an integer between ${MIN_MAX_TOKENS} and ${MAX_MAX_TOKENS}` };
+      }
+      maxTokens = options.maxTokens;
+    }
+
     let durationMs;
     if (options.durationMs !== undefined) {
       if (!Number.isSafeInteger(options.durationMs) || options.durationMs < 60000 || options.durationMs > 21600000) {
@@ -717,8 +1104,11 @@ class ExternalPlayService {
       durationMs = options.durationMs;
     }
 
-    let maxActions = this.defaultMaxActions;
-    if (options.maxActions !== undefined) {
+    let maxActions;
+    if (maxTokens !== undefined) {
+      maxActions = undefined;
+      durationMs = undefined;
+    } else if (options.maxActions !== undefined) {
       if (!Number.isSafeInteger(options.maxActions) || options.maxActions < 1 || options.maxActions > 100000) {
         throw { status: 400, code: "INVALID_ARGUMENT", message: "max_actions must be an integer between 1 and 100000" };
       }
@@ -726,6 +1116,8 @@ class ExternalPlayService {
     } else if (durationMs !== undefined) {
       // Backward-compatible service API for persisted legacy timed runs and old callers.
       maxActions = undefined;
+    } else {
+      maxActions = this.defaultMaxActions;
     }
 
     let winThreshold;
@@ -736,7 +1128,7 @@ class ExternalPlayService {
       winThreshold = options.winThreshold;
     }
 
-    return { durationMs, maxActions, winThreshold };
+    return { durationMs, maxActions, maxTokens, winThreshold };
   }
 
   async createRun(options = {}) {
@@ -763,6 +1155,7 @@ class ExternalPlayService {
         frozenWorldBundle: options.frozenWorldBundle,
         durationMs: normalized.durationMs,
         maxActions: normalized.maxActions,
+        maxTokens: normalized.maxTokens,
         winThreshold: normalized.winThreshold
       });
       this._refreshClaimState();
@@ -796,7 +1189,9 @@ class ExternalPlayService {
         run_id: `ext-${crypto.randomUUID()}`
       }));
       const commonConfig = {
-        ...(normalized.maxActions ? { max_actions: normalized.maxActions } : { duration_ms: normalized.durationMs }),
+        ...(normalized.maxTokens
+          ? { max_tokens: normalized.maxTokens }
+          : (normalized.maxActions ? { max_actions: normalized.maxActions } : { duration_ms: normalized.durationMs })),
         ...(normalized.winThreshold ? { win_threshold: normalized.winThreshold } : {})
       };
       const manifest = {
@@ -817,6 +1212,7 @@ class ExternalPlayService {
             frozenWorldBundle,
             durationMs: normalized.durationMs,
             maxActions: normalized.maxActions,
+            maxTokens: normalized.maxTokens,
             winThreshold: normalized.winThreshold,
             groupId,
             entryId: entry.entry_id,
@@ -862,6 +1258,7 @@ class ExternalPlayService {
     }));
     this._refreshClaimState();
     this.groupStore.maybeFinalize(groupId);
+    await this._notifyLifecycle({ type: "group_cancelled", groupId });
     return this.getGroup(groupId);
   }
 
@@ -920,7 +1317,7 @@ class ExternalPlayService {
       throw { status: 400, code: "INVALID_ARGUMENT", message: `Invalid external run id: ${runId}` };
     }
 
-    return await this.admissionMutex.withLock(async () => {
+    const result = await this.admissionMutex.withLock(async () => {
       await this._deleteRunLocked(runId);
 
       // 若被删 run 属于未完成运行组，先标记席位取消再触发组状态更新，防止运行组永久卡在 running
@@ -939,15 +1336,19 @@ class ExternalPlayService {
       this._refreshClaimState();
       return { id: runId, deleted: true };
     });
+    await this._notifyLifecycle({ type: "run_deleted", runId });
+    return result;
   }
 
   async deleteGroup(groupId) {
-    return await this.admissionMutex.withLock(async () => {
+    let deletedRunIds = [];
+    const result = await this.admissionMutex.withLock(async () => {
       const record = this.groupStore.get(groupId);
       if (!record) {
         throw { status: 404, code: "NOT_FOUND", message: `Run group not found: ${groupId}` };
       }
 
+      deletedRunIds = record.manifest.entries.map((entry) => entry.run_id);
       for (const entry of record.manifest.entries) {
         await this._deleteRunLocked(entry.run_id);
       }
@@ -956,6 +1357,8 @@ class ExternalPlayService {
       this._refreshClaimState();
       return { deleted: true, group_id: groupId };
     });
+    await this._notifyLifecycle({ type: "group_deleted", groupId, runIds: deletedRunIds });
+    return result;
   }
 
   async claimRun(controllerInfo, args = {}, operationId = null, abortSignal = null) {
@@ -1430,7 +1833,7 @@ class ExternalPlayService {
     return result;
   }
 
-  shutdown() {
+  _shutdownCore() {
     this.serviceState = "SHUTDOWN";
     if (this._cleanupTimer) {
       clearInterval(this._cleanupTimer);
@@ -1444,8 +1847,23 @@ class ExternalPlayService {
     this.resumeRequests.clear();
     this.controllerResumeIndex.clear();
     this.claimHistory.clear();
+    this.runnerTokens.clear();
     this._releaseServerLock();
     this._clearServerJson();
+  }
+
+  async shutdownAsync() {
+    if (this._shutdownDone) return;
+    this._shutdownDone = true;
+    await this._notifyLifecycle({ type: "shutdown", sync: false });
+    this._shutdownCore();
+  }
+
+  shutdown() {
+    if (this._shutdownDone) return;
+    this._shutdownDone = true;
+    this._notifyLifecycleSync({ type: "shutdown", sync: true });
+    this._shutdownCore();
   }
 }
 
@@ -1464,7 +1882,7 @@ class RunInstance {
     this.worldBundlePath = path.join(runDir, "world-bundle.json");
     this.blobsDir = path.join(runDir, "blobs");
 
-    this.status = "armed"; // armed | active | finalizing | won | action_limit | timed_out | cancelled | failed
+    this.status = "armed"; // armed | active | finalizing | won | action_limit | timed_out | token_limit | cancelled | failed
     this.outcome = null;
     this.startedAt = null;
     this.deadlineAt = null;
@@ -1472,7 +1890,12 @@ class RunInstance {
     this.endedAt = null;
     this.durationMs = manifest.duration_ms || null;
     this.maxActions = manifest.max_actions || null;
+    this.maxTokens = manifest.max_tokens || null;
     this.winThreshold = manifest.win_threshold || null;
+    this.tokenUsage = createEmptyTokenUsage();
+    this.hasTokenUsage = false;
+    this.tokenBudgetExhausted = false;
+    this.tokenExhaustedReason = null;
     this.declaredCli = null;
     this.modelName = initialOpts.modelName || null;
     this.harnessName = initialOpts.harnessName || null;
@@ -1539,6 +1962,136 @@ class RunInstance {
     };
   }
 
+  getTokenUsageSummary() {
+    if (this.maxTokens != null || this.hasTokenUsage) {
+      return cloneTokenUsage(this.tokenUsage);
+    }
+    return null;
+  }
+
+  getTokenBudget() {
+    const ended = this.status === "finalizing" || TERMINAL_STATUSES.has(this.status);
+    const tokensUsed = this.tokenUsage.total_tokens;
+    const tokensRemaining = this.maxTokens != null ? Math.max(0, this.maxTokens - tokensUsed) : null;
+    return {
+      run_id: this.runId,
+      status: this.status,
+      ended,
+      outcome: this.outcome || this.targetOutcome || null,
+      max_tokens: this.maxTokens,
+      tokens_used: tokensUsed,
+      tokens_remaining: tokensRemaining,
+      token_budget_exhausted: Boolean(this.tokenBudgetExhausted || (this.maxTokens != null && tokensUsed >= this.maxTokens)),
+      token_usage: cloneTokenUsage(this.tokenUsage)
+    };
+  }
+
+  async recordTokenUsage(normalized, runnerId = "internal-pi-runner") {
+    return await this.sessionMutex.withLock(async () => {
+      if (this._deleted) {
+        throw { status: 404, code: "NOT_FOUND", message: `Run ${this.runId} has been deleted` };
+      }
+
+      // armed 阶段拒绝入账，绝不在 started_at === null 时触发 token_limit
+      if (this.status === "armed") {
+        throw { status: 409, code: "RUN_NOT_ACTIVE", message: `Run ${this.runId} is armed and not active yet` };
+      }
+
+      // finalizing 或终态下幂等返回 ended: true，不覆盖既有 targetOutcome
+      if (this.status === "finalizing" || TERMINAL_STATUSES.has(this.status)) {
+        const tokensUsed = this.tokenUsage.total_tokens;
+        const tokensRemaining = this.maxTokens != null ? Math.max(0, this.maxTokens - tokensUsed) : null;
+        return {
+          run_id: this.runId,
+          status: this.status,
+          ended: true,
+          outcome: this.outcome || this.targetOutcome || null,
+          max_tokens: this.maxTokens,
+          tokens_used: tokensUsed,
+          tokens_remaining: tokensRemaining,
+          token_usage: cloneTokenUsage(this.tokenUsage)
+        };
+      }
+
+      const fingerprint = crypto.createHash("sha256").update(canonicalizeJson({
+        event_kind: normalized.event_kind,
+        delta: normalized.delta,
+        pricing_source: normalized.pricing_source,
+        api_pricing: normalized.api_pricing,
+        budget_exhausted: normalized.budget_exhausted,
+        exhausted_reason: normalized.exhausted_reason
+      })).digest("hex");
+
+      // 同 runId + operation_id 幂等校验
+      if (this.operationIndex.has(normalized.operation_id)) {
+        const cached = this.operationIndex.get(normalized.operation_id);
+        if (cached.type !== "token_usage" || cached.request_fingerprint !== fingerprint) {
+          throw { status: 409, code: "IDEMPOTENCY_CONFLICT", message: "Operation ID already used with different token usage payload" };
+        }
+        const tokensUsed = this.tokenUsage.total_tokens;
+        const tokensRemaining = this.maxTokens != null ? Math.max(0, this.maxTokens - tokensUsed) : null;
+        const ended = this.status === "finalizing" || TERMINAL_STATUSES.has(this.status);
+        return {
+          run_id: this.runId,
+          status: this.status,
+          ended,
+          outcome: this.outcome || this.targetOutcome || null,
+          max_tokens: this.maxTokens,
+          tokens_used: tokensUsed,
+          tokens_remaining: tokensRemaining,
+          token_usage: cloneTokenUsage(this.tokenUsage)
+        };
+      }
+
+      const nextSummary = applyTokenUsageDelta(this.tokenUsage, normalized);
+      const reachedLimit = Boolean(
+        this.maxTokens && (nextSummary.total_tokens >= this.maxTokens || normalized.budget_exhausted === true)
+      );
+      const effectiveBudgetExhausted = Boolean(normalized.budget_exhausted || reachedLimit);
+      const effectiveReason = normalized.exhausted_reason
+        || (reachedLimit ? `Run reached the ${this.maxTokens}-token limit` : null);
+
+      const nextEventId = this.lastEventId + 1;
+      const usageRecord = {
+        journal_seq: this.lastJournalSeq + 1,
+        timestamp: new Date().toISOString(),
+        run_id: this.runId,
+        type: "token_usage",
+        operation_id: normalized.operation_id,
+        request_fingerprint: fingerprint,
+        runner_id: runnerId,
+        event_id: nextEventId,
+        event_kind: normalized.event_kind,
+        delta: normalized.delta,
+        token_usage: nextSummary,
+        budget_exhausted: effectiveBudgetExhausted,
+        exhausted_reason: effectiveReason
+      };
+
+      await this.appendJournalRecord(usageRecord);
+
+      if (reachedLimit) {
+        this.tokenBudgetExhausted = true;
+        this.tokenExhaustedReason = effectiveReason;
+        await this._startFinalize("token_limit", effectiveReason);
+      }
+
+      const tokensUsed = this.tokenUsage.total_tokens;
+      const tokensRemaining = this.maxTokens != null ? Math.max(0, this.maxTokens - tokensUsed) : null;
+      const ended = this.status === "finalizing" || TERMINAL_STATUSES.has(this.status);
+      return {
+        run_id: this.runId,
+        status: this.status,
+        ended,
+        outcome: this.outcome || this.targetOutcome || null,
+        max_tokens: this.maxTokens,
+        tokens_used: tokensUsed,
+        tokens_remaining: tokensRemaining,
+        token_usage: cloneTokenUsage(this.tokenUsage)
+      };
+    });
+  }
+
   _startProgressMetadata({ deadlineAt = this.deadlineAt, observation = null, status = this.status } = {}) {
     const ended = TERMINAL_STATUSES.has(status);
     const progress = {
@@ -1547,12 +2100,28 @@ class RunInstance {
       ended,
       ...(ended && this.outcome ? { outcome: this.outcome } : {})
     };
+    const costMeta = this.tokenUsage.estimated_cost_usd != null
+      ? { estimated_cost_usd: this.tokenUsage.estimated_cost_usd }
+      : {};
 
     if (this.maxActions) {
       return {
         ...progress,
         max_actions: this.maxActions,
-        actions_remaining: Math.max(0, this.maxActions - this.lastActionSeq)
+        actions_remaining: Math.max(0, this.maxActions - this.lastActionSeq),
+        ...(this.hasTokenUsage ? { tokens_used: this.tokenUsage.total_tokens } : {}),
+        ...costMeta
+      };
+    }
+
+    if (this.maxTokens) {
+      const tokensUsed = this.tokenUsage.total_tokens;
+      return {
+        ...progress,
+        max_tokens: this.maxTokens,
+        tokens_used: tokensUsed,
+        tokens_remaining: Math.max(0, this.maxTokens - tokensUsed),
+        ...costMeta
       };
     }
 
@@ -1563,7 +2132,9 @@ class RunInstance {
       ...(deadlineAt ? { deadline_at: deadlineAt } : {}),
       time_remaining_ms: Number.isFinite(deadlineMs)
         ? Math.max(0, deadlineMs - Date.now())
-        : this.durationMs
+        : this.durationMs,
+      ...(this.hasTokenUsage ? { tokens_used: this.tokenUsage.total_tokens } : {}),
+      ...costMeta
     };
   }
 
@@ -1709,6 +2280,7 @@ class RunInstance {
         this.baseViewerStateDigest = record.base_viewer_state_digest;
         this.durationMs = record.duration_ms || null;
         this.maxActions = record.max_actions || null;
+        this.maxTokens = record.max_tokens || null;
         this.winThreshold = record.win_threshold || null;
         this.modelName = record.model_name || this.modelName || null;
         this.harnessName = record.harness_name || this.harnessName || null;
@@ -1718,6 +2290,7 @@ class RunInstance {
         this.status = "active";
         this.startedAt = record.started_at;
         this.deadlineAt = record.deadline_at || null;
+        if (record.max_tokens) this.maxTokens = record.max_tokens;
         this.maxLeaseEpoch = record.lease_epoch;
         this.declaredCli = record.declared_cli || record.controller_id?.split("-")[0] || "stdio-mcp";
         this.modelName = record.model_name || this.modelName || null;
@@ -1763,6 +2336,16 @@ class RunInstance {
 
       case "action_rejected":
         this.lastEventId = record.event_id;
+        break;
+
+      case "token_usage":
+        this.lastEventId = record.event_id;
+        this.tokenUsage = cloneTokenUsage(record.token_usage);
+        this.hasTokenUsage = true;
+        if (record.budget_exhausted) {
+          this.tokenBudgetExhausted = true;
+          this.tokenExhaustedReason = record.exhausted_reason || this.tokenExhaustedReason;
+        }
         break;
 
       case "finalize_intent":
@@ -1820,7 +2403,9 @@ class RunInstance {
         started_at: record.started_at,
         ...(this.maxActions
           ? { max_actions: this.maxActions }
-          : { deadline_at: record.deadline_at, duration_ms: this.durationMs }),
+          : (this.maxTokens
+            ? { max_tokens: this.maxTokens }
+            : { deadline_at: record.deadline_at, duration_ms: this.durationMs })),
         controller_id: record.controller_id,
         declared_cli: record.declared_cli
       };
@@ -1841,6 +2426,14 @@ class RunInstance {
         action_seq: this.lastActionSeq,
         tool: record.tool,
         error: record.error_payload.message
+      };
+      this._broadcastSSE(sseData);
+    } else if (record.type === "token_usage") {
+      const sseData = {
+        event_id: record.event_id,
+        type: "token_usage",
+        max_tokens: this.maxTokens || null,
+        token_usage: cloneTokenUsage(record.token_usage)
       };
       this._broadcastSSE(sseData);
     } else if (record.type === "run_finalized" || record.type === "run_failed") {
@@ -2039,6 +2632,10 @@ class RunInstance {
       this.projectedJournalSeq = 0;
       this.lastActionSeq = 0;
       this.lastEventId = 0;
+      this.tokenUsage = createEmptyTokenUsage();
+      this.hasTokenUsage = false;
+      this.tokenBudgetExhausted = false;
+      this.tokenExhaustedReason = null;
       this.gameSession = null;
 
       const actionRecords = [];
@@ -2220,9 +2817,14 @@ class RunInstance {
           await this.appendJournalRecord(revokeRecord);
         }
 
-        // Complete a run that crashed after committing its final allowed action.
+        // Complete a run that crashed after committing its final allowed action or exhausting tokens.
         if (this.maxActions && this.lastActionSeq >= this.maxActions) {
           await this._startFinalize("action_limit", `Run reached the ${this.maxActions}-action limit`);
+        } else if (this.maxTokens && (this.tokenUsage.total_tokens >= this.maxTokens || this.tokenBudgetExhausted)) {
+          await this._startFinalize(
+            "token_limit",
+            this.tokenExhaustedReason || `Run reached the ${this.maxTokens}-token limit`
+          );
         } else if (this.deadlineAt && Date.now() >= Date.parse(this.deadlineAt)) {
           await this._startFinalize("timed_out", "Deadline passed during server downtime");
         } else {
@@ -2230,7 +2832,10 @@ class RunInstance {
         }
       } else if (this.status === "finalizing") {
         // Resume finalize worker with preserved target outcome
-        this._runFinalizeWorker(this.targetOutcome || (this.maxActions ? "action_limit" : "timed_out"));
+        const fallbackOutcome = this.maxActions
+          ? "action_limit"
+          : (this.maxTokens ? "token_limit" : "timed_out");
+        this._runFinalizeWorker(this.targetOutcome || fallbackOutcome);
       }
     });
   }
@@ -2285,7 +2890,8 @@ class RunInstance {
 
       const leaseId = `lease-${crypto.randomUUID()}`;
       const startedAt = new Date().toISOString();
-      const deadlineAt = this.maxActions ? null : new Date(Date.now() + this.durationMs).toISOString();
+      // 仅限时模式设置 deadlineAt，绝不为 max_tokens 局构造 Date.now() + null
+      const deadlineAt = this.durationMs ? new Date(Date.now() + this.durationMs).toISOString() : null;
       const expiresAt = new Date(Date.now() + LEASE_TTL_MS).toISOString();
       const declaredCli = controllerInfo?.declaredCli || controllerInfo?.clientInfo?.name || "stdio-mcp";
 
@@ -2320,7 +2926,9 @@ class RunInstance {
         lease_id: leaseId,
         lease_epoch: 1,
         started_at: startedAt,
-        ...(this.maxActions ? { max_actions: this.maxActions } : { deadline_at: deadlineAt }),
+        ...(this.maxActions
+          ? { max_actions: this.maxActions }
+          : (this.maxTokens ? { max_tokens: this.maxTokens } : { deadline_at: deadlineAt })),
         lease_expires_at: expiresAt,
         initial_sanitized_result: sanitizedResult
       };
@@ -2564,14 +3172,31 @@ class RunInstance {
     return await this.projectionMutex.withLock(async () => {
       this._assertAvailableForSession("observe");
       const snap = this.gameSession ? getBridge().sessionSnapshot(this.gameSession) : {};
+      const budgetMeta = this.maxActions
+        ? { max_actions: this.maxActions, actions_remaining: Math.max(0, this.maxActions - this.lastActionSeq) }
+        : (this.maxTokens
+          ? {
+              max_tokens: this.maxTokens,
+              tokens_used: this.tokenUsage.total_tokens,
+              tokens_remaining: Math.max(0, this.maxTokens - this.tokenUsage.total_tokens)
+            }
+          : (this.durationMs
+            ? {
+                duration_ms: this.durationMs,
+                ...(this.deadlineAt ? {
+                  deadline_at: this.deadlineAt,
+                  time_remaining_ms: Math.max(0, Date.parse(this.deadlineAt) - Date.now())
+                } : {})
+              }
+            : {}));
       return {
         run_id: this.runId,
         status: this.status,
         action_seq: this.lastActionSeq,
         ended: this.status !== "active",
-        ...(this.maxActions
-          ? { max_actions: this.maxActions, actions_remaining: Math.max(0, this.maxActions - this.lastActionSeq) }
-          : {}),
+        ...budgetMeta,
+        ...(!this.maxTokens && this.hasTokenUsage ? { tokens_used: this.tokenUsage.total_tokens } : {}),
+        ...(this.tokenUsage.estimated_cost_usd != null ? { estimated_cost_usd: this.tokenUsage.estimated_cost_usd } : {}),
         viewer_state_hash: this.currentViewerStateHash,
         observation: sanitizeObservationForMcp(snap)
       };
@@ -2641,6 +3266,30 @@ class RunInstance {
         return {
           content: [{ type: "text", text: JSON.stringify({ outcome: "action_limit", ended: true, action_seq: this.lastActionSeq }) }],
           isError: false
+        };
+      }
+
+      // 服务端 Token 硬刹车：越界后禁止提交任何游戏动作并立即结为 token_limit
+      if (this.maxTokens && (this.tokenUsage.total_tokens >= this.maxTokens || this.tokenBudgetExhausted)) {
+        const reason = this.tokenExhaustedReason || `Run reached the ${this.maxTokens}-token limit`;
+        await this._startFinalize("token_limit", reason);
+        return {
+          resultType: "complete",
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              ok: false,
+              error: "Token budget exhausted",
+              outcome: "token_limit",
+              ended: true,
+              action_seq: this.lastActionSeq,
+              max_tokens: this.maxTokens,
+              tokens_used: this.tokenUsage.total_tokens,
+              tokens_remaining: 0,
+              ...(this.tokenUsage.estimated_cost_usd != null ? { estimated_cost_usd: this.tokenUsage.estimated_cost_usd } : {})
+            })
+          }],
+          isError: true
         };
       }
 
@@ -2801,11 +3450,19 @@ class RunInstance {
               ended,
               ...(this.maxActions
                 ? { max_actions: this.maxActions, actions_remaining: Math.max(0, this.maxActions - nextActionSeq) }
-                : (this.deadlineAt ? {
-                    duration_ms: this.durationMs,
-                    deadline_at: this.deadlineAt,
-                    time_remaining_ms: Math.max(0, Date.parse(this.deadlineAt) - Date.now())
-                  } : {}))
+                : (this.maxTokens
+                  ? {
+                      max_tokens: this.maxTokens,
+                      tokens_used: this.tokenUsage.total_tokens,
+                      tokens_remaining: Math.max(0, this.maxTokens - this.tokenUsage.total_tokens)
+                    }
+                  : (this.deadlineAt ? {
+                      duration_ms: this.durationMs,
+                      deadline_at: this.deadlineAt,
+                      time_remaining_ms: Math.max(0, Date.parse(this.deadlineAt) - Date.now())
+                    } : {}))),
+              ...(!this.maxTokens && this.hasTokenUsage ? { tokens_used: this.tokenUsage.total_tokens } : {}),
+              ...(this.tokenUsage.estimated_cost_usd != null ? { estimated_cost_usd: this.tokenUsage.estimated_cost_usd } : {})
             })
           }
         ],
@@ -2844,17 +3501,23 @@ class RunInstance {
   }
 
   async cancelRun() {
-    return await this.sessionMutex.withLock(async () => {
+    let shouldNotify = false;
+    const res = await this.sessionMutex.withLock(async () => {
       this._assertAvailableForSession("cancel");
-      if (["won", "action_limit", "timed_out", "cancelled", "failed"].includes(this.status)) {
+      if (TERMINAL_STATUSES.has(this.status)) {
         return this.finalResponse || { run_id: this.runId, outcome: this.status, ended: true };
       }
       if (this.status === "finalizing") {
         return { run_id: this.runId, status: "finalizing" };
       }
       await this._startFinalize("cancelled", "User requested manual cancellation");
+      shouldNotify = true;
       return { run_id: this.runId, status: "finalizing" };
     });
+    if (shouldNotify) {
+      await this.service._notifyLifecycle({ type: "run_cancelled", runId: this.runId });
+    }
+    return res;
   }
 
   async _startFinalize(outcome, reason) {
@@ -2892,7 +3555,7 @@ class RunInstance {
       try {
         await this.sessionMutex.withLock(async () => {
           if (this._deleted) return;
-          if (["won", "action_limit", "timed_out", "cancelled", "failed"].includes(this.status)) return;
+          if (TERMINAL_STATUSES.has(this.status)) return;
 
           // 结算前确保 actions.jsonl 完整对齐权威 WAL，杜绝副本写入缺失导致结算指标偏离
           this._reconcileActionsJsonl();
@@ -2945,13 +3608,13 @@ class RunInstance {
   }
 
   async _recordFinalizeFailure(error) {
-    if (this._deleted || ["won", "action_limit", "timed_out", "cancelled", "failed"].includes(this.status)) {
+    if (this._deleted || TERMINAL_STATUSES.has(this.status)) {
       return;
     }
     try {
       await this.sessionMutex.withLock(async () => {
         if (this._deleted) return;
-        if (["won", "action_limit", "timed_out", "cancelled", "failed"].includes(this.status)) return;
+        if (TERMINAL_STATUSES.has(this.status)) return;
 
         let partialSummaryDigest = null;
         let summaryAvailable = false;
@@ -2974,6 +3637,8 @@ class RunInstance {
               rooms_total: 256,
               actions_total: 0,
               novelty: 0,
+              ...(this.maxTokens ? { max_tokens: this.maxTokens } : {}),
+              ...(this.maxTokens || this.hasTokenUsage ? { token_usage: cloneTokenUsage(this.tokenUsage) } : {}),
               declared_cli: this.harnessName || this.declaredCli || "unknown",
               declared_model: this.modelName || null,
               ...(this.manifest.group_id ? {
@@ -3133,6 +3798,8 @@ class SummaryBuilder {
       rooms_total: roomsTotal,
       actions_total: actionsTotal,
       novelty,
+      ...(run.maxTokens ? { max_tokens: run.maxTokens } : {}),
+      ...(run.maxTokens || run.hasTokenUsage ? { token_usage: cloneTokenUsage(run.tokenUsage) } : {}),
       declared_cli: run.harnessName || run.declaredCli || run.currentLease?.declaredCli || run.currentLease?.controllerId || "unknown",
       declared_model: run.modelName || null,
       ...(run.manifest.group_id ? {
@@ -3645,6 +4312,7 @@ function mapToolToMessage(tool, args = {}) {
 }
 
 module.exports = {
+  DEFAULT_MAX_TOKENS,
   ExternalPlayService,
   RunInstance,
   SummaryBuilder,

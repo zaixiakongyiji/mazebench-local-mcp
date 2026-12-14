@@ -909,13 +909,15 @@ function createServerApp(options = {}) {
     remote,
     worldMaps
   });
+  const customExternalPlay = options.externalPlay || externalPlay;
+  const customPiRunnerManager = options.piRunnerManager || null;
   const router = createRequestRouter({
     agentRuns: customAgentRuns,
     buildMazePreviewData,
     buildMazeWorldMapEditorData,
     buildWorlds,
     capabilities: customCapabilities,
-    externalPlay,
+    externalPlay: customExternalPlay,
     getContentType,
     getEditableLevel,
     getGame,
@@ -925,6 +927,7 @@ function createServerApp(options = {}) {
     getLevelState,
     gamesDir: GAMES_DIR,
     loadJson,
+    piRunnerManager: customPiRunnerManager,
     publicFileRoutes: PUBLIC_FILE_ROUTES,
     readJsonBody,
     remote,
@@ -943,6 +946,7 @@ function createServerApp(options = {}) {
     capabilities: customCapabilities,
     primeIntegration: customPrimeIntegration,
     agentRuns: customAgentRuns,
+    piRunnerManager: customPiRunnerManager,
     handleRequest: router.handleRequest,
     createRequestHandler: () => async (req, res) => {
       try {

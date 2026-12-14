@@ -146,7 +146,8 @@ function buildLeaderboardRankings(runsList, formatItem) {
 
 function completionTier(outcome) {
   if (outcome === "won") return 2;
-  if (outcome === "action_limit" || outcome === "timed_out") return 1;
+  // token_limit 与 action_limit / timed_out 同属正常耗尽预算的完成层级
+  if (outcome === "action_limit" || outcome === "timed_out" || outcome === "token_limit") return 1;
   return 0;
 }
 
@@ -170,7 +171,9 @@ function rankCompetitionEntries(entries) {
     rooms_visited: Number(entry.rooms_visited) || 0,
     gems_collected: Number(entry.gems_collected) || 0,
     novelty: Number(entry.novelty) || 0,
-    actions_total: Number(entry.actions_total) || 0
+    actions_total: Number(entry.actions_total) || 0,
+    ...(entry.tokens_used !== undefined ? { tokens_used: entry.tokens_used } : {}),
+    ...(entry.estimated_cost_usd !== undefined ? { estimated_cost_usd: entry.estimated_cost_usd } : {})
   }));
 }
 

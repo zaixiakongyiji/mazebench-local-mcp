@@ -33,6 +33,7 @@ const bundleSchema = {
             "base_viewer_state_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
             "duration_ms": { "type": "integer", "minimum": 1000 },
             "max_actions": { "type": "integer", "minimum": 1 },
+            "max_tokens": { "type": "integer", "minimum": 1000 },
             "win_threshold": { "type": "integer", "minimum": 1 },
             "model_name": { "type": ["string", "null"], "maxLength": 128 },
             "harness_name": { "type": ["string", "null"], "maxLength": 128 }
@@ -56,6 +57,7 @@ const bundleSchema = {
             "started_at": { "type": "string", "format": "date-time" },
             "deadline_at": { "type": "string", "format": "date-time" },
             "max_actions": { "type": "integer", "minimum": 1 },
+            "max_tokens": { "type": "integer", "minimum": 1000 },
             "lease_expires_at": { "type": "string", "format": "date-time" },
             "initial_sanitized_result": { "$ref": "#/$defs/mcp_call_result" }
           },
@@ -145,10 +147,29 @@ const bundleSchema = {
             "journal_seq": { "type": "integer", "minimum": 1 },
             "timestamp": { "type": "string", "format": "date-time" },
             "run_id": { "type": "string", "pattern": "^ext-[0-9a-fA-F-]+$" },
+            "type": { "const": "token_usage" },
+            "operation_id": { "type": "string", "maxLength": 128 },
+            "request_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "runner_id": { "type": "string", "maxLength": 128 },
+            "event_id": { "type": "integer", "minimum": 1 },
+            "event_kind": { "type": "string", "enum": ["turn", "compaction", "budget_exhausted"] },
+            "delta": { "$ref": "#/$defs/token_usage_delta" },
+            "token_usage": { "$ref": "#/$defs/token_usage_summary" },
+            "budget_exhausted": { "type": "boolean" },
+            "exhausted_reason": { "type": ["string", "null"], "maxLength": 256 }
+          },
+          "required": ["journal_seq", "timestamp", "run_id", "type", "operation_id", "request_fingerprint", "runner_id", "event_id", "event_kind", "delta", "token_usage", "budget_exhausted", "exhausted_reason"],
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "journal_seq": { "type": "integer", "minimum": 1 },
+            "timestamp": { "type": "string", "format": "date-time" },
+            "run_id": { "type": "string", "pattern": "^ext-[0-9a-fA-F-]+$" },
             "type": { "const": "finalize_intent" },
             "operation_id": { "type": "string", "maxLength": 128 },
             "request_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-            "target_outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "cancelled"] },
+            "target_outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "token_limit", "cancelled"] },
             "finalize_seq": { "type": "integer", "minimum": 1 },
             "finalize_started_at": { "type": "string", "format": "date-time" },
             "reason": { "type": "string", "maxLength": 256 }
@@ -162,7 +183,7 @@ const bundleSchema = {
             "timestamp": { "type": "string", "format": "date-time" },
             "run_id": { "type": "string", "pattern": "^ext-[0-9a-fA-F-]+$" },
             "type": { "const": "run_finalized" },
-            "outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "cancelled"] },
+            "outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "token_limit", "cancelled"] },
             "ended_event_id": { "type": "integer", "minimum": 1 },
             "summary_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
             "operation_id": { "type": "string", "maxLength": 128 },
@@ -413,6 +434,67 @@ const bundleSchema = {
       },
       "additionalProperties": false
     },
+    "api_pricing_info": {
+      "type": "object",
+      "required": ["model", "provider", "input", "output", "cache_read", "cache_write"],
+      "properties": {
+        "model": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "provider": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "input": { "type": "number", "minimum": 0 },
+        "output": { "type": "number", "minimum": 0 },
+        "cache_read": { "type": "number", "minimum": 0 },
+        "cache_write": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "token_usage_delta": {
+      "type": "object",
+      "required": [
+        "input_tokens", "cached_input_tokens", "cache_write_tokens",
+        "output_tokens", "reasoning_tokens", "total_tokens", "turn_cost_usd"
+      ],
+      "properties": {
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "cached_input_tokens": { "type": "integer", "minimum": 0 },
+        "cache_write_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "reasoning_tokens": { "type": "integer", "minimum": 0 },
+        "total_tokens": { "type": "integer", "minimum": 0 },
+        "turn_cost_usd": { "type": ["number", "null"], "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "token_usage_summary": {
+      "type": "object",
+      "required": [
+        "total_tokens", "input_tokens", "cached_input_tokens", "cache_write_tokens",
+        "output_tokens", "reasoning_tokens", "turns", "compactions",
+        "zero_usage_turns", "consecutive_zero_usage_turns", "zero_usage_warning",
+        "estimated_cost_usd", "pricing_source", "api_pricing"
+      ],
+      "properties": {
+        "total_tokens": { "type": "integer", "minimum": 0 },
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "cached_input_tokens": { "type": "integer", "minimum": 0 },
+        "cache_write_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "reasoning_tokens": { "type": "integer", "minimum": 0 },
+        "turns": { "type": "integer", "minimum": 0 },
+        "compactions": { "type": "integer", "minimum": 0 },
+        "zero_usage_turns": { "type": "integer", "minimum": 0 },
+        "consecutive_zero_usage_turns": { "type": "integer", "minimum": 0 },
+        "zero_usage_warning": { "type": "boolean" },
+        "estimated_cost_usd": { "type": ["number", "null"], "minimum": 0 },
+        "pricing_source": { "type": "string", "enum": ["provider", "override", "catalog", "local_free", "unavailable"] },
+        "api_pricing": {
+          "oneOf": [
+            { "$ref": "#/$defs/api_pricing_info" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "summary_v1": {
       "type": "object",
       "required": [
@@ -424,7 +506,7 @@ const bundleSchema = {
       "properties": {
         "summary_schema_version": { "type": "integer", "const": 1 },
         "run_id": { "type": "string", "pattern": "^ext-[0-9a-fA-F-]+$" },
-        "outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "cancelled", "failed"] },
+        "outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "token_limit", "cancelled", "failed"] },
         "is_partial": { "type": "boolean" },
         "started_at": { "type": ["string", "null"], "format": "date-time" },
         "ended_at": { "type": "string", "format": "date-time" },
@@ -435,6 +517,8 @@ const bundleSchema = {
         "rooms_total": { "type": "integer", "minimum": 0 },
         "actions_total": { "type": "integer", "minimum": 0 },
         "novelty": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "max_tokens": { "type": "integer", "minimum": 1000 },
+        "token_usage": { "$ref": "#/$defs/token_usage_summary" },
         "declared_cli": { "type": "string", "maxLength": 128 },
         "declared_model": { "type": ["string", "null"], "maxLength": 128 },
         "group_id": { "type": "string", "pattern": "^grp-[0-9a-fA-F-]+$" },
@@ -459,7 +543,7 @@ const bundleSchema = {
       "oneOf": [
         {
           "properties": {
-            "outcome": { "enum": ["won", "action_limit", "timed_out"] },
+            "outcome": { "enum": ["won", "action_limit", "timed_out", "token_limit"] },
             "is_partial": { "const": false },
             "started_at": { "type": "string", "format": "date-time" },
             "elapsed_seconds": { "type": "number", "minimum": 0 }
@@ -504,6 +588,7 @@ const bundleSchema = {
         "created_at": { "type": "string", "format": "date-time" },
         "duration_ms": { "type": "integer", "minimum": 1000 },
         "max_actions": { "type": "integer", "minimum": 1 },
+        "max_tokens": { "type": "integer", "minimum": 1000 },
         "win_threshold": { "type": "integer", "minimum": 1 },
         "group_id": { "type": "string", "pattern": "^grp-[0-9a-fA-F-]+$" },
         "entry_id": { "type": "string", "pattern": "^entry-[1-8]$" },
@@ -525,11 +610,13 @@ const bundleSchema = {
           "properties": {
             "max_actions": { "type": "integer", "minimum": 1, "maximum": 100000 },
             "duration_ms": { "type": "integer", "minimum": 60000, "maximum": 21600000 },
+            "max_tokens": { "type": "integer", "minimum": 1000, "maximum": 10000000000 },
             "win_threshold": { "type": "integer", "minimum": 1, "maximum": 100 }
           },
           "oneOf": [
-            { "required": ["max_actions"], "not": { "required": ["duration_ms"] } },
-            { "required": ["duration_ms"], "not": { "required": ["max_actions"] } }
+            { "required": ["max_actions"], "not": { "anyOf": [{ "required": ["duration_ms"] }, { "required": ["max_tokens"] }] } },
+            { "required": ["duration_ms"], "not": { "anyOf": [{ "required": ["max_actions"] }, { "required": ["max_tokens"] }] } },
+            { "required": ["max_tokens"], "not": { "anyOf": [{ "required": ["max_actions"] }, { "required": ["duration_ms"] }] } }
           ],
           "additionalProperties": false
         },
@@ -579,7 +666,9 @@ const bundleSchema = {
                   "rooms_visited": { "type": "integer", "minimum": 0 },
                   "gems_collected": { "type": "integer", "minimum": 0 },
                   "novelty": { "type": "integer", "minimum": 0, "maximum": 100 },
-                  "actions_total": { "type": "integer", "minimum": 0 }
+                  "actions_total": { "type": "integer", "minimum": 0 },
+                  "tokens_used": { "type": ["integer", "null"], "minimum": 0 },
+                  "estimated_cost_usd": { "type": ["number", "null"], "minimum": 0 }
                 },
                 "additionalProperties": false
               }
@@ -601,7 +690,7 @@ const bundleSchema = {
           "run_id": { "type": "string", "pattern": "^ext-[0-9a-fA-F-]+$" },
           "model_name": { "type": ["string", "null"], "maxLength": 128 },
           "harness": { "type": ["string", "null"], "maxLength": 128 },
-          "status": { "type": "string", "enum": ["won", "action_limit", "timed_out", "cancelled", "failed"] },
+          "status": { "type": "string", "enum": ["won", "action_limit", "timed_out", "token_limit", "cancelled", "failed"] },
           "outcome": { "type": ["string", "null"] },
           "started_at": { "type": ["string", "null"], "format": "date-time" },
           "ended_at": { "type": ["string", "null"], "format": "date-time" },
@@ -609,7 +698,11 @@ const bundleSchema = {
           "gems_collected": { "type": "integer", "minimum": 0 },
           "actions_total": { "type": "integer", "minimum": 0 },
           "novelty": { "type": "integer", "minimum": 0, "maximum": 100 },
-          "replay_url": { "type": "string", "maxLength": 256 }
+          "replay_url": { "type": "string", "maxLength": 256 },
+          "max_tokens": { "type": ["integer", "null"], "minimum": 1000 },
+          "tokens_used": { "type": ["integer", "null"], "minimum": 0 },
+          "estimated_cost_usd": { "type": ["number", "null"], "minimum": 0 },
+          "pricing_source": { "type": ["string", "null"], "enum": ["provider", "override", "catalog", "local_free", "unavailable", null] }
         },
         "additionalProperties": false
       }
@@ -711,7 +804,7 @@ const bundleSchema = {
       "required": ["run_id", "outcome", "summary_digest", "summary_url"],
       "properties": {
         "run_id": { "type": "string", "pattern": "^ext-[0-9a-fA-F-]+$" },
-        "outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "cancelled", "failed"] },
+        "outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "token_limit", "cancelled", "failed"] },
         "ended": { "type": "boolean", "const": true },
         "summary_digest": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
         "summary_url": { "type": ["string", "null"], "maxLength": 256 }
@@ -730,6 +823,7 @@ const bundleSchema = {
             "deadline_at": { "type": "string", "format": "date-time" },
             "duration_ms": { "type": "integer", "minimum": 1000 },
             "max_actions": { "type": "integer", "minimum": 1 },
+            "max_tokens": { "type": "integer", "minimum": 1000 },
             "controller_id": { "type": ["string", "null"], "maxLength": 128 },
             "declared_cli": { "type": ["string", "null"], "maxLength": 128 }
           },
@@ -761,9 +855,19 @@ const bundleSchema = {
         {
           "properties": {
             "event_id": { "type": "integer", "minimum": 1 },
+            "type": { "const": "token_usage" },
+            "max_tokens": { "type": ["integer", "null"], "minimum": 1000 },
+            "token_usage": { "$ref": "#/$defs/token_usage_summary" }
+          },
+          "required": ["event_id", "type", "max_tokens", "token_usage"],
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "event_id": { "type": "integer", "minimum": 1 },
             "type": { "const": "ended" },
             "action_seq": { "type": "integer", "minimum": 0 },
-            "outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "cancelled", "failed"] },
+            "outcome": { "type": "string", "enum": ["won", "action_limit", "timed_out", "token_limit", "cancelled", "failed"] },
             "summary_digest": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
             "summary_url": { "type": ["string", "null"], "maxLength": 256 }
           },
