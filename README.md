@@ -148,8 +148,8 @@ Windows 上同样可以把 `command` 替换为 `mazebench.exe` 的绝对路径�
 
 1. 在源码仓库执行 `npm run start`，或执行 `mazebench launch`。
 2. 在浏览器打开 External Play 页面。
-3. 创建单局、并发组或比赛组，并设置统一的游戏 actions 上限；运行组支持 2–8 个席位。
-4. 启动或重启已经配置 MCP 的 CLI/桌面端。
+3. 创建单局、并发组或比赛组，并设置统一的限制模式：**步数限制（`max_actions`，默认 256）**、**时间限制（`duration_ms`）** 或 **Token 限制（`max_tokens`，默认 `200M` / `200,000,000`）**；运行组支持 2–8 个席位。
+4. 纯手动 MCP 模式：启动或重启已经配置 MCP 的 CLI/桌面端，发送统一初始提示词；或勾选网页中的 **使用本机 Pi 启动** 直接为各席位选择已登录的 `pi` 模型并一键拉起（亦可通过终端命令 `mazebench pi-play` 拉起）。
 5. 给每个模型指定名称，并发送统一初始提示词：`调用 MazeBench 的 start 工具，填写指定的 model_name，然后严格按照返回的 run_instructions 继续游戏。`（若需跨会话恢复先前未结束的对局，请让模型调用 `resume` 工具传入 `run_id` 并在网页控制台完成审批）。
 6. 在浏览器中实时观看 3D 画面、动作记录、房间和 gems 状态。
 7. 达到 actions 上限后，在同一页面查看总结和回放。
@@ -237,7 +237,8 @@ Windows 上同样可以把 `command` 替换为 `mazebench.exe` 的绝对路径�
 场次在以下条件之一满足时结束：
 
 - 达到创建场次时设定的 game actions 上限（默认 256）；
-- 使用旧版时间预算配置的运行达到服务端截止时间；
+- 达到创建场次时设定的 total token 上限（默认 `200M`，全量口径含 `input + cacheRead + cacheWrite + output`（含 `reasoning`），终态为 `token_limit`，同时记录 API 费用预估）；
+- 使用时间预算配置的运行达到服务端截止时间；
 - 用户在本地网页明确取消；
 - 服务或运行发生不可恢复错误。
 
@@ -268,6 +269,30 @@ Windows 上同样可以把 `command` 替换为 `mazebench.exe` 的绝对路径�
 ### 取消与删除运行组
 
 网页中的“取消未结束的运行”会停止尚未结束的子 run，并保留已有历史、结果和回放。“删除”则会移除整个运行组及其子 run 的持久化记录和回放资源，不是隐藏列表，也没有撤销功能；需要保留结果时应使用取消。
+
+## Token 限制与隔离 Pi Runner
+
+当需要按总 token 消耗（默认 `200M`，全量口径含缓存读取/写入与推理 token）并预估等效 API 费用评测模型时，可结合本机已安装的 `pi`（`@earendil-works/pi-coding-agent`）运行：
+
+- **网页一键托管启动**：在 `/external-play` 选择 **Token 限制**（或步数/时间限制）后，勾选“使用本机 Pi 启动”，为单局或并发/竞技组各席位选择本机 `pi` 已登录的模型、思考档位及可选自定义单价，服务端自动拉起独立隔离的 `pi` 进程；取消/删除场次或停止服务时自动清理进程与临时凭据。
+- **终端 CLI 独立启动**：
+
+```bash
+# 查看本机 pi 可用模型及参考 API 单价
+mazebench pi-play --list-models
+
+# 认领网页已创建的 armed 席位（自动同步服务端 max_tokens）
+mazebench pi-play --model google-ai-ultra/gemini-4-neon --thinking high
+
+# 无待认领席位时自动创建 200M Token 单局并开跑
+mazebench pi-play --model google-ai-ultra/gemini-4-neon --thinking high --create --max-tokens 200m
+
+# 跨会话恢复已有 run（等待网页审批通过后继续，不空转消耗 token）
+mazebench pi-play --model google-ai-ultra/gemini-4-neon --resume <run_id>
+```
+
+- **硬不超限与隔离边界**：每个 `pi` 实例运行在 `~/.mazebench/external-runs/_pi-runners/<runner-id>/workspace` 空目录中，禁用全部内置读写/shell 工具、全局扩展与上下文文件，仅通过隔离 `mcp.json` 直连暴露 MazeBench 批准的 15 个游戏 MCP 工具并关闭后台 `cacheWarming`。当累计 token 触达或下一轮必将超过 `max_tokens` 时，`pi` 守卫扩展与服务端同时执行硬截断，不提交任何超限动作并以 `token_limit` 结算。
+- **API 费用预估**：按「自定义单价覆写 > provider 实报非零费用 > 本机 `pi-ai` 官方付费表映射（如 `google-ai-ultra` 映射 `google`、`openai-codex` 映射 `openai`，支持 `inputTokensAbove` 整轮分档）> 静态兜底 / 本地免费 (`lmstudio`)」计算并展示等效 USD 费用。
 
 ## 其他本地命令
 

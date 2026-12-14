@@ -2377,6 +2377,25 @@ function createAgentRunService({
     return readClaudeRunModelId(runId, requested) || resolveClaudeCatalogModelId(requested) || modelName;
   }
 
+  // 格式化 Token 额度短标签（如 200000000 -> "200M"）
+  function formatTokenLimitLabel(maxTokens) {
+    const n = Number(maxTokens);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    if (n >= 1_000_000_000) {
+      const b = n / 1_000_000_000;
+      return Number.isInteger(b) ? `${b}B` : `${Number(b.toFixed(2))}B`;
+    }
+    if (n >= 1_000_000) {
+      const m = n / 1_000_000;
+      return Number.isInteger(m) ? `${m}M` : `${Number(m.toFixed(2))}M`;
+    }
+    if (n >= 1_000) {
+      const k = n / 1_000;
+      return Number.isInteger(k) ? `${k}K` : `${Number(k.toFixed(1))}K`;
+    }
+    return `${Math.round(n)}`;
+  }
+
   function summarizeExternalRun(entryName, itemDir = null) {
     const dirs = resolveExternalRunDirs(entryName);
     if (!dirs) return null;
@@ -2401,6 +2420,7 @@ function createAgentRunService({
     let journalStarted = null;
     let journalOutcome = null;
     let journalTurns = 0;
+    let journalTokenUsage = null;
     try {
       if (fs.existsSync(manifestPath)) manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     } catch (_e) {}
@@ -2427,6 +2447,9 @@ function createAgentRunService({
               }
               if (rec.type === "action_committed") {
                 if (rec.action_seq != null) journalTurns = Math.max(journalTurns, rec.action_seq);
+              }
+              if (rec.type === "token_usage" && rec.token_usage) {
+                journalTokenUsage = rec.token_usage;
               }
               if (rec.type === "run_finalized" || rec.type === "run_failed") {
                 journalOutcome = rec.outcome || (rec.type === "run_failed" ? "failed" : null);
@@ -2460,12 +2483,12 @@ function createAgentRunService({
     let status = "waiting";
     if (summary) {
       if (summary.outcome === "won") status = "finished";
-      else if (["action_limit", "timed_out", "cancelled"].includes(summary.outcome)) status = "stopped";
+      else if (["action_limit", "timed_out", "token_limit", "cancelled"].includes(summary.outcome)) status = "stopped";
       else if (summary.outcome === "failed") status = "failed";
       else status = "finished";
     } else if (journalOutcome) {
       if (journalOutcome === "won") status = "finished";
-      else if (["action_limit", "timed_out", "cancelled"].includes(journalOutcome)) status = "stopped";
+      else if (["action_limit", "timed_out", "token_limit", "cancelled"].includes(journalOutcome)) status = "stopped";
       else if (journalOutcome === "failed") status = "failed";
       else status = "finished";
     } else if (journalStarted || manifest.claimed_at) {
@@ -2482,13 +2505,31 @@ function createAgentRunService({
       (Array.isArray(summary?.route) ? summary.route.length : 1);
     const roomTotal = summary?.rooms_total ?? 256;
     const novelty = getRunFinalNovelty(runDir, summary);
+    // 显式三态预算判断：Token 限制优先独立，绝不伪造 max_actions: 256 或 unlimited: true
+    const rawMaxTokens = manifest.max_tokens ?? summary?.max_tokens ?? journalMeta?.max_tokens ?? journalStarted?.max_tokens ?? null;
+    const maxTokens = rawMaxTokens != null && Number(rawMaxTokens) > 0 ? Number(rawMaxTokens) : null;
+    const isTokenLimited = Boolean(maxTokens != null);
     const isTimeLimited = Boolean(
-      (manifest.duration_ms && manifest.max_actions == null) ||
-      (summary?.duration_ms && summary?.max_actions == null)
+      !isTokenLimited && (
+        (manifest.duration_ms && manifest.max_actions == null) ||
+        (summary?.duration_ms && summary?.max_actions == null)
+      )
     );
-    const durationMs = manifest.duration_ms ?? summary?.duration_ms ?? (summary?.elapsed_seconds ? Math.round(summary.elapsed_seconds * 1000) : null);
+    const durationMs = isTokenLimited
+      ? null
+      : (manifest.duration_ms ?? summary?.duration_ms ?? (summary?.elapsed_seconds ? Math.round(summary.elapsed_seconds * 1000) : null));
     const elapsedSeconds = Number.isFinite(Number(summary?.elapsed_seconds)) ? Number(summary.elapsed_seconds) : null;
-    const maxActions = isTimeLimited ? null : Number(manifest.max_actions ?? summary?.actions_total ?? summary?.max_actions ?? 256);
+    const maxActions = (isTimeLimited || isTokenLimited)
+      ? null
+      : Number(manifest.max_actions ?? summary?.actions_total ?? summary?.max_actions ?? 256);
+    const tokenUsage = summary?.token_usage || journalTokenUsage || null;
+    const tokensUsed = tokenUsage && Number.isFinite(Number(tokenUsage.total_tokens))
+      ? Number(tokenUsage.total_tokens)
+      : (isTokenLimited ? 0 : null);
+    const estimatedCostUsd = tokenUsage && tokenUsage.estimated_cost_usd != null && Number.isFinite(Number(tokenUsage.estimated_cost_usd))
+      ? Number(tokenUsage.estimated_cost_usd)
+      : null;
+    const pricingSource = tokenUsage?.pricing_source || null;
 
     return {
       id: entryName,
@@ -2506,10 +2547,16 @@ function createAgentRunService({
       turns,
       moves: turns,
       max_actions: maxActions,
+      max_tokens: maxTokens,
       duration_ms: durationMs,
       elapsed_seconds: elapsedSeconds,
       is_time_limited: isTimeLimited,
-      unlimited: !isTimeLimited && !manifest.max_actions && !summary?.actions_total,
+      is_token_limited: isTokenLimited,
+      tokens_used: tokensUsed,
+      estimated_cost_usd: estimatedCostUsd,
+      pricing_source: pricingSource,
+      token_usage: tokenUsage,
+      unlimited: !isTimeLimited && !isTokenLimited && !manifest.max_actions && !summary?.actions_total,
       gem_count: gemCount,
       gem_total: gemTotal,
       room_count: roomCount,
@@ -2864,10 +2911,14 @@ function createAgentRunService({
   }
 
   function isStandard256Steps(run) {
-    if (run.is_time_limited) return false;
+    if (run.is_time_limited || run.is_token_limited) return false;
     const turns = Number(run.turns ?? run.moves ?? 0);
     const maxActions = Number(run.max_actions ?? run.moves ?? 256);
     return turns <= 256 && maxActions <= 256;
+  }
+
+  function isTokenLimitedRun(run) {
+    return Boolean(run.is_token_limited);
   }
 
   function isUnder60Min(run) {
@@ -2909,13 +2960,23 @@ function createAgentRunService({
 
     let configLabel = run.harness_label || run.harness || "";
     if (!configLabel) {
-      if (run.is_time_limited && run.duration_ms) {
+      if (run.is_token_limited && run.max_tokens) {
+        configLabel = `${formatTokenLimitLabel(run.max_tokens)} tokens`;
+      } else if (run.is_time_limited && run.duration_ms) {
         const mins = Math.round(Number(run.duration_ms) / 60000);
         configLabel = mins >= 1 ? `${mins}m limit` : `${Math.round(Number(run.duration_ms) / 1000)}s limit`;
       } else {
         configLabel = run.max_actions ? `${run.max_actions} actions` : (run.kind === "external" ? "External MCP" : "Native Runner");
       }
     }
+
+    const limitLabel = run.is_token_limited && run.max_tokens
+      ? formatTokenLimitLabel(run.max_tokens)
+      : (run.is_time_limited && run.duration_ms
+        ? (Math.round(Number(run.duration_ms) / 60000) >= 1
+            ? `${Math.round(Number(run.duration_ms) / 60000)}m`
+            : `${Math.round(Number(run.duration_ms) / 1000)}s`)
+        : null);
 
     return {
       rank,
@@ -2931,15 +2992,21 @@ function createAgentRunService({
       complete: Boolean(run.complete),
       turns: Number(run.turns ?? run.moves ?? 0),
       moves: Number(run.moves ?? run.turns ?? 0),
-      max_actions: run.is_time_limited ? null : Number(run.max_actions ?? run.moves ?? 256),
+      max_actions: (run.is_time_limited || run.is_token_limited) ? null : Number(run.max_actions ?? run.moves ?? 256),
+      max_tokens: run.max_tokens != null ? Number(run.max_tokens) : null,
       duration_ms: run.duration_ms != null ? Number(run.duration_ms) : null,
       elapsed_seconds: Number.isFinite(Number(run.elapsed_seconds)) ? Number(run.elapsed_seconds) : null,
       is_time_limited: Boolean(run.is_time_limited),
-      limit_label: run.is_time_limited && run.duration_ms
-        ? (Math.round(Number(run.duration_ms) / 60000) >= 1
-            ? `${Math.round(Number(run.duration_ms) / 60000)}m`
-            : `${Math.round(Number(run.duration_ms) / 1000)}s`)
-        : null,
+      is_token_limited: Boolean(run.is_token_limited),
+      tokens_used: run.tokens_used != null
+        ? Number(run.tokens_used)
+        : (run.token_usage?.total_tokens != null ? Number(run.token_usage.total_tokens) : null),
+      estimated_cost_usd: run.estimated_cost_usd != null
+        ? Number(run.estimated_cost_usd)
+        : (run.token_usage?.estimated_cost_usd != null ? Number(run.token_usage.estimated_cost_usd) : null),
+      pricing_source: run.pricing_source || run.token_usage?.pricing_source || null,
+      token_usage: run.token_usage || null,
+      limit_label: limitLabel,
       gem_count: gemCount,
       gem_total: gemTotal,
       gem_percentage: gemPct,
@@ -2959,12 +3026,14 @@ function createAgentRunService({
     const standardRuns = namedRuns.filter(isStandard256Steps);
     const timeUnder60Runs = namedRuns.filter(isUnder60Min);
     const timeOver60Runs = namedRuns.filter(isOver60Min);
+    const tokenLimitedRuns = namedRuns.filter(isTokenLimitedRun);
 
     return {
       total_named_runs: namedRuns.length,
       standard: buildLeaderboardRankings(standardRuns, formatLeaderboardItem),
       time_under_60m: buildLeaderboardRankings(timeUnder60Runs, formatLeaderboardItem),
       time_over_60m: buildLeaderboardRankings(timeOver60Runs, formatLeaderboardItem),
+      token_limited: buildLeaderboardRankings(tokenLimitedRuns, formatLeaderboardItem),
       all: buildLeaderboardRankings(namedRuns, formatLeaderboardItem)
     };
   }
@@ -3023,12 +3092,16 @@ function createAgentRunService({
     }
 
     let journalMeta = null;
+    let journalTokenUsage = null;
     const blobCache = new Map();
     if (fs.existsSync(journalPath)) {
       try {
         forEachJsonLineInFile(journalPath, (ev) => {
           if (!journalMeta && ev.type === "run_started") {
             journalMeta = ev;
+          }
+          if (ev.type === "token_usage" && ev.token_usage) {
+            journalTokenUsage = ev.token_usage;
           }
           if (ev.type === "action_committed") {
             const pv = resolvePostViewerState(runDir, ev.action_record, blobCache);
@@ -3146,12 +3219,29 @@ function createAgentRunService({
         ? progressCurve
         : (summary?.progress_curve?.length ? summary.progress_curve : progressCurve);
 
+    const rawDiagMaxTokens = summary?.max_tokens ?? manifest.max_tokens ?? journalMeta?.max_tokens ?? null;
+    const diagMaxTokens = rawDiagMaxTokens != null && Number(rawDiagMaxTokens) > 0 ? Number(rawDiagMaxTokens) : null;
+    const diagIsTokenLimited = Boolean(diagMaxTokens != null);
+    const diagIsTimeLimited = Boolean(
+      !diagIsTokenLimited && (
+        (manifest.duration_ms && manifest.max_actions == null) ||
+        (summary?.duration_ms && summary?.max_actions == null)
+      )
+    );
+    const diagMaxActions = (diagIsTokenLimited || diagIsTimeLimited)
+      ? null
+      : (summary?.max_actions ?? manifest.max_actions ?? 256);
+    const diagTokenUsage = summary?.token_usage || journalTokenUsage || null;
+
     return {
       run_id: runId,
       model_name: modelName,
       harness,
       turns: summary?.actions_total ?? trajectory.length ?? 0,
-      max_actions: summary?.max_actions ?? manifest.max_actions ?? 256,
+      max_actions: diagMaxActions,
+      max_tokens: diagMaxTokens,
+      is_token_limited: diagIsTokenLimited,
+      token_usage: diagTokenUsage,
       room_count: summary?.rooms_visited ?? (roomsVisitedSet.size || 1),
       room_total: summary?.rooms_total ?? 256,
       gem_count: summary?.gems_collected ?? gemsCollected ?? 0,

@@ -3,7 +3,8 @@ const fs = require("fs");
 const path = require("path");
 const { getRunFinalNovelty, rankCompetitionEntries } = require("./run-rankings");
 
-const TERMINAL_STATUSES = new Set(["won", "action_limit", "timed_out", "cancelled", "failed"]);
+// 统一终态集合，供服务、组结算与 MCP 适配器共用
+const TERMINAL_STATUSES = new Set(["won", "action_limit", "timed_out", "token_limit", "cancelled", "failed"]);
 
 function readJson(filePath, fallback = null) {
   try {
@@ -206,6 +207,18 @@ class ExternalRunGroupStore {
       }
     }
 
+    const tokenUsage = summary?.token_usage || run?.tokenUsage || null;
+    const maxTokens = run?.maxTokens ?? summary?.max_tokens ?? null;
+    const hasTokenInfo = Boolean(
+      maxTokens != null
+      || (tokenUsage && (
+        Number(tokenUsage.total_tokens) > 0
+        || Number(tokenUsage.turns) > 0
+        || Number(tokenUsage.compactions) > 0
+        || tokenUsage.estimated_cost_usd != null
+      ))
+    );
+
     return {
       entry_id: entry.entry_id,
       run_id: entry.run_id,
@@ -219,7 +232,13 @@ class ExternalRunGroupStore {
       gems_collected: gemsCollected,
       actions_total: Number(summary?.actions_total ?? run?.lastActionSeq ?? failure?.actions_total) || 0,
       novelty: run ? getRunFinalNovelty(run.runDir, summary) : (Number(failure?.novelty) || 0),
-      replay_url: `/external-play/${encodeURIComponent(entry.run_id)}`
+      replay_url: `/external-play/${encodeURIComponent(entry.run_id)}`,
+      ...(hasTokenInfo ? {
+        max_tokens: maxTokens,
+        tokens_used: tokenUsage ? (Number(tokenUsage.total_tokens) || 0) : 0,
+        estimated_cost_usd: tokenUsage && tokenUsage.estimated_cost_usd != null ? Number(tokenUsage.estimated_cost_usd) : null,
+        pricing_source: tokenUsage?.pricing_source || null
+      } : {})
     };
   }
 

@@ -38,6 +38,25 @@ const PLAY_HUD_ICONS = Object.freeze({
   rooms: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M11 20H2"></path><path d="M11 4.562v16.157a1 1 0 0 0 1.242.97L19 20V5.562a2 2 0 0 0-1.515-1.94l-4-1A2 2 0 0 0 11 4.561z"></path><path d="M11 4H8a2 2 0 0 0-2 2v14"></path><path d="M14 12h.01"></path><path d="M22 20h-3"></path></svg>`
 });
 
+// 服务端紧凑格式化 Token 数量（供首屏 SSR 展示）
+function formatCompactTokensServer(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return "0";
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(n % 1_000_000_000 === 0 ? 0 : 2)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1)}K`;
+  return String(Math.round(n));
+}
+
+function formatCostUsdServer(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  if (n === 0) return "~$0.00";
+  if (n < 0.01) return `~$${n.toFixed(4)}`;
+  return `~$${n.toFixed(2)}`;
+}
+
 // Page renderers. Shared chrome and the complete world-editor frontend are
 // canonical in this repo; Maze Jam consumes them during its build:
 //   - site pages load /site.css + /build-theme.css + /local-site.css
@@ -1535,7 +1554,7 @@ args = ["mcp"]</code></pre>
 
         <section class="panel">
           <h2 data-i18n="create_session_title">Create New Session</h2>
-          <form id="create-external-run-form" style="display: flex; flex-direction: column; gap: 14px; max-width: 480px; margin-top: 12px;">
+          <form id="create-external-run-form" style="display: flex; flex-direction: column; gap: 14px; max-width: 680px; margin-top: 12px;">
             <div class="field">
               <span data-i18n="session_type_label">Session Type</span>
               <div class="external-session-type" role="radiogroup" aria-label="Session type">
@@ -1562,14 +1581,18 @@ args = ["mcp"]</code></pre>
             </label>
             <div class="field">
               <span data-i18n="limit_mode_label">Limit Mode</span>
-              <div class="limit-mode-toggle" style="display: flex; gap: 8px; margin-top: 6px;">
-                <label id="mode-opt-actions" class="limit-mode-option is-selected" style="flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 12px; background: rgba(124, 58, 237, 0.2); border: 1px solid #7c3aed; border-radius: 8px; cursor: pointer; font-size: 0.9rem; font-weight: 500; transition: all 0.2s;">
+              <div class="limit-mode-toggle" style="display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap;">
+                <label id="mode-opt-actions" class="limit-mode-option is-selected" style="flex: 1; min-width: 120px; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 12px; background: rgba(124, 58, 237, 0.2); border: 1px solid #7c3aed; border-radius: 8px; cursor: pointer; font-size: 0.9rem; font-weight: 500; transition: all 0.2s;">
                   <input type="radio" name="ext-limit-mode" value="actions" checked style="display: none;">
                   <span>🎯</span> <span data-i18n="limit_mode_actions">Action Limit</span>
                 </label>
-                <label id="mode-opt-time" class="limit-mode-option" style="flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 12px; background: rgba(30, 41, 59, 0.7); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 8px; cursor: pointer; font-size: 0.9rem; font-weight: 500; transition: all 0.2s;">
+                <label id="mode-opt-time" class="limit-mode-option" style="flex: 1; min-width: 120px; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 12px; background: rgba(30, 41, 59, 0.7); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 8px; cursor: pointer; font-size: 0.9rem; font-weight: 500; transition: all 0.2s;">
                   <input type="radio" name="ext-limit-mode" value="time" style="display: none;">
                   <span>⏱️</span> <span data-i18n="limit_mode_time">Time Limit</span>
+                </label>
+                <label id="mode-opt-tokens" class="limit-mode-option" style="flex: 1; min-width: 120px; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 12px; background: rgba(30, 41, 59, 0.7); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 8px; cursor: pointer; font-size: 0.9rem; font-weight: 500; transition: all 0.2s;">
+                  <input type="radio" name="ext-limit-mode" value="tokens" style="display: none;">
+                  <span>🪙</span> <span data-i18n="limit_mode_tokens">Token Limit</span>
                 </label>
               </div>
             </div>
@@ -1582,13 +1605,41 @@ args = ["mcp"]</code></pre>
                 <span data-i18n="time_limit_label">Time Limit (seconds)</span>
                 <input type="number" id="ext-time-limit" min="60" max="21600" value="120" placeholder="120">
               </label>
-              <div class="preset-pills" style="display: flex; gap: 6px; margin-top: 6px;">
+              <div class="preset-pills" style="display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap;">
                 <button type="button" class="preset-btn" data-seconds="60" style="background: rgba(30, 41, 59, 0.8); border: 1px solid rgba(148, 163, 184, 0.3); color: #cbd5e1; border-radius: 6px; padding: 3px 8px; font-size: 0.75rem; cursor: pointer;">60s</button>
                 <button type="button" class="preset-btn" data-seconds="120" style="background: rgba(124, 58, 237, 0.25); border: 1px solid #7c3aed; color: #c4b5fd; border-radius: 6px; padding: 3px 8px; font-size: 0.75rem; cursor: pointer;">120s</button>
                 <button type="button" class="preset-btn" data-seconds="300" style="background: rgba(30, 41, 59, 0.8); border: 1px solid rgba(148, 163, 184, 0.3); color: #cbd5e1; border-radius: 6px; padding: 3px 8px; font-size: 0.75rem; cursor: pointer;">300s (5m)</button>
                 <button type="button" class="preset-btn" data-seconds="600" style="background: rgba(30, 41, 59, 0.8); border: 1px solid rgba(148, 163, 184, 0.3); color: #cbd5e1; border-radius: 6px; padding: 3px 8px; font-size: 0.75rem; cursor: pointer;">600s (10m)</button>
               </div>
               <p class="muted" style="font-size: 0.75rem; margin: 4px 0 0 0; color: #94a3b8;" data-i18n="time_limit_hint">In seconds. The session will finalize as timed_out once the deadline is reached.</p>
+            </div>
+            <div class="field" id="field-token-limit" style="display: none;">
+              <label for="ext-token-limit" style="display: flex; flex-direction: column; gap: 4px;">
+                <span data-i18n="token_limit_label">Token Limit</span>
+                <input type="number" id="ext-token-limit" min="1000" max="10000000000" step="1000" value="200000000" data-i18n-placeholder="token_limit_placeholder" placeholder="200000000">
+              </label>
+              <div class="preset-pills" style="display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap;">
+                <button type="button" class="preset-btn" data-tokens="10000000" style="background: rgba(30, 41, 59, 0.8); border: 1px solid rgba(148, 163, 184, 0.3); color: #cbd5e1; border-radius: 6px; padding: 3px 8px; font-size: 0.75rem; cursor: pointer;">10M</button>
+                <button type="button" class="preset-btn" data-tokens="50000000" style="background: rgba(30, 41, 59, 0.8); border: 1px solid rgba(148, 163, 184, 0.3); color: #cbd5e1; border-radius: 6px; padding: 3px 8px; font-size: 0.75rem; cursor: pointer;">50M</button>
+                <button type="button" class="preset-btn" data-tokens="100000000" style="background: rgba(30, 41, 59, 0.8); border: 1px solid rgba(148, 163, 184, 0.3); color: #cbd5e1; border-radius: 6px; padding: 3px 8px; font-size: 0.75rem; cursor: pointer;">100M</button>
+                <button type="button" class="preset-btn" data-tokens="200000000" style="background: rgba(124, 58, 237, 0.25); border: 1px solid #7c3aed; color: #c4b5fd; border-radius: 6px; padding: 3px 8px; font-size: 0.75rem; cursor: pointer;">200M</button>
+              </div>
+              <p class="muted" style="font-size: 0.75rem; margin: 4px 0 0 0; color: #94a3b8;" data-i18n="token_limit_hint">Counted by totalTokens (input, cache, output/reasoning). Session finalizes as token_limit once exhausted.</p>
+            </div>
+            <div class="pi-launcher-box" id="ext-pi-launcher-box">
+              <label class="pi-launcher-toggle">
+                <input type="checkbox" id="ext-pi-enable">
+                <span>🤖</span>
+                <span data-i18n="pi_launcher_toggle">Launch with local Pi</span>
+              </label>
+              <div id="ext-pi-panel" class="pi-launcher-panel" hidden>
+                <div class="pi-launcher-header">
+                  <p class="muted" style="margin: 0; font-size: 0.8rem;" data-i18n="pi_launcher_desc">Automatically claims seats with isolated local Pi runners, tracking live tokens and estimated API cost.</p>
+                  <button type="button" id="ext-pi-refresh-btn" class="button button--small" data-i18n="pi_refresh_models">Refresh Models</button>
+                </div>
+                <p id="ext-pi-status" class="pi-status-msg muted"></p>
+                <div id="ext-pi-seats" class="pi-seats-list"></div>
+              </div>
             </div>
             <button class="button button--primary" type="submit" id="create-ext-run-btn" data-i18n="create_btn">Create Armed Session</button>
             <p id="create-ext-status" class="author-status" role="status" aria-live="polite"></p>
@@ -1619,6 +1670,12 @@ args = ["mcp"]</code></pre>
           <h2 data-i18n="ext_bootstrap_title">Model bootstrap prompt</h2>
           <pre><code>调用 MazeBench 的 start 工具，填写指定的 model_name，然后严格按照返回的 run_instructions 继续游戏。</code></pre>
           <p class="muted" data-i18n="ext_bootstrap_desc">Open one model client per slot. Each first start call claims exactly one available run.</p>
+        </section>
+        <section id="external-group-pi-section" class="panel external-group-pi-panel" hidden>
+          <div class="section-heading">
+            <h2 data-i18n="pi_runner_status_title">Local Pi Runners</h2>
+          </div>
+          <div id="external-group-pi-list" class="external-group-pi-list"></div>
         </section>
         <section class="external-group-results" aria-labelledby="external-group-results-title">
           <div class="section-heading"><h2 id="external-group-results-title" data-i18n="ext_runs_title">Runs</h2><span id="external-group-claim-count"></span></div>
@@ -1659,21 +1716,39 @@ args = ["mcp"]</code></pre>
         }
       : {};
 
+    const maxTokens = run.maxTokens ?? run.max_tokens ?? null;
+    const maxActions = run.maxActions ?? run.max_actions ?? null;
+    const durationMs = run.durationMs ?? run.duration_ms ?? null;
+    const tokenUsage = run.tokenUsage ?? run.token_usage ?? null;
+
     const clientRunData = {
       run_id: run.runId,
       status: run.status,
       started_at: run.startedAt,
-      max_actions: run.maxActions,
-      duration_ms: run.durationMs,
-      deadline_at: run.deadlineAt,
+      max_actions: maxActions,
+      duration_ms: durationMs,
+      deadline_at: run.deadlineAt ?? null,
+      max_tokens: maxTokens,
+      token_usage: tokenUsage,
       model_name: run.modelName || "",
       harness_name: run.harnessName || ""
     };
 
-    const initialBudgetIcon = run.maxActions ? "🎯" : "⏱️";
-    const initialBudgetText = run.maxActions
-      ? `${run.maxActions} actions left`
-      : `${Math.round((run.durationMs || 120000) / 1000)}s limit`;
+    // 显式三态预算初始展示（tokens / actions / time）
+    const initialBudgetIcon = maxTokens ? "🪙" : (maxActions ? "🎯" : "⏱️");
+    const initialBudgetText = maxTokens
+      ? `${formatCompactTokensServer(Math.max(0, Number(maxTokens) - Number(tokenUsage?.total_tokens || 0)))} tokens left`
+      : (maxActions
+        ? `${maxActions} actions left`
+        : `${Math.round((durationMs || 120000) / 1000)}s limit`);
+
+    const initialTokensUsed = Number(tokenUsage?.total_tokens || 0);
+    const initialCostText = formatCostUsdServer(tokenUsage?.estimated_cost_usd);
+    const initialTokenHudBase = maxTokens
+      ? `${formatCompactTokensServer(initialTokensUsed)} / ${formatCompactTokensServer(maxTokens)}`
+      : `${formatCompactTokensServer(initialTokensUsed)} tok`;
+    const initialTokenHudText = initialCostText ? `${initialTokenHudBase} · ${initialCostText}` : initialTokenHudBase;
+    const showInitialTokenHud = Boolean(maxTokens || tokenUsage);
 
     const modelDisplay = run.modelName ? ` · Model: ${escapeHtml(run.modelName)}` : "";
     const harnessDisplay = run.harnessName ? ` · Harness: ${escapeHtml(run.harnessName)}` : "";
@@ -1718,11 +1793,16 @@ args = ["mcp"]</code></pre>
         <!-- Top HUD Data Pods (Centered At Top) -->
         <nav id="spectator-top-hud" class="spectator-top-hud" aria-label="Spectator top stats">
           <span id="spectator-budget" class="spectator-badge timer-badge">${initialBudgetIcon} <strong id="spectator-budget-val">${escapeHtml(initialBudgetText)}</strong></span>
+          <span id="spectator-token-hud" class="spectator-badge token-hud-badge" ${showInitialTokenHud ? "" : "hidden"}>🪙 <strong id="spectator-token-val">${escapeHtml(initialTokenHudText)}</strong></span>
           <span id="spectator-rooms-stat" class="spectator-badge">🏛️ <strong id="spectator-rooms-val">1</strong></span>
           <span id="spectator-gems" class="spectator-badge">💎 <strong id="spectator-gems-val">0</strong></span>
           <span id="spectator-actions" class="spectator-badge">👟 <strong id="spectator-actions-val">0</strong></span>
           <span id="spectator-room" class="spectator-badge">🚪 <strong id="spectator-room-val">level_HxI</strong></span>
           <span id="controller-status" class="spectator-badge controller-badge">Controller: Disconnected</span>
+          <span id="spectator-pi-runner" class="spectator-badge pi-runner-badge" hidden>
+            <span id="spectator-pi-status-text">Pi: —</span>
+            <button id="spectator-pi-stop-btn" class="button--danger button--xs" type="button" data-i18n="pi_stop_runner" hidden>Stop Pi</button>
+          </span>
           <button id="spectator-resume-btn" class="spectator-badge resume-badge" type="button" style="cursor: pointer; background: rgba(234, 179, 8, 0.2); color: #facc15; border: 1px solid #ca8a04;" hidden>🔄 <span id="spectator-resume-btn-text">恢复申请 (0)</span></button>
           <button id="cancel-run-btn" class="button--danger button--small" type="button" data-i18n="cancel_run">Cancel Run</button>
         </nav>
@@ -1771,6 +1851,8 @@ args = ["mcp"]</code></pre>
               <div class="summary-stat"><label data-i18n="summary_gems_collected">Gems Collected</label><span id="summary-gems">-</span></div>
               <div class="summary-stat"><label data-i18n="summary_rooms_visited">Rooms Visited</label><span id="summary-rooms">-</span></div>
               <div class="summary-stat"><label data-i18n="summary_declared_cli">Declared CLI</label><span id="summary-cli">-</span></div>
+              <div class="summary-stat" id="summary-tokens-stat" hidden><label data-i18n="summary_tokens_used">Token Usage</label><span id="summary-tokens">-</span><small id="summary-tokens-breakdown" class="summary-stat-sub"></small></div>
+              <div class="summary-stat" id="summary-cost-stat" hidden><label data-i18n="summary_estimated_cost">Estimated API Cost</label><span id="summary-cost">-</span><small id="summary-cost-source" class="summary-stat-sub"></small></div>
             </div>
             <div class="summary-actions">
               <button id="summary-replay-btn" class="button button--primary" type="button" data-i18n="summary_replay">Replay from Beginning</button>
@@ -1858,6 +1940,7 @@ args = ["mcp"]</code></pre>
                   <button class="filter-option" type="button" data-scope="standard" data-i18n="lb_scope_standard" aria-pressed="true">≤256 Steps</button>
                   <button class="filter-option" type="button" data-scope="time_under_60m" data-i18n="lb_scope_time_under_60m" aria-pressed="false">≤60 Min</button>
                   <button class="filter-option" type="button" data-scope="time_over_60m" data-i18n="lb_scope_time_over_60m" aria-pressed="false">&gt;60 Min</button>
+                  <button class="filter-option" type="button" data-scope="token_limited" data-i18n="lb_scope_token_limited" aria-pressed="false">Token Budget</button>
                   <button class="filter-option" type="button" data-scope="all" data-i18n="lb_scope_all" aria-pressed="false">All Records</button>
                 </div>
               </div>
@@ -1906,6 +1989,14 @@ args = ["mcp"]</code></pre>
                 <div class="diag-stat-card">
                   <span class="diag-stat-label" id="diag-actions-label" data-i18n="lb_max_actions">MAX ACTIONS</span>
                   <div class="diag-stat-value"><strong id="diag-actions">256</strong></div>
+                </div>
+                <div class="diag-stat-card" id="diag-tokens-card" hidden>
+                  <span class="diag-stat-label" data-i18n="lb_tokens_used">TOKENS USED</span>
+                  <div class="diag-stat-value"><strong id="diag-tokens">-</strong></div>
+                </div>
+                <div class="diag-stat-card" id="diag-cost-card" hidden>
+                  <span class="diag-stat-label" data-i18n="lb_estimated_cost">EST. API COST</span>
+                  <div class="diag-stat-value"><strong id="diag-cost">-</strong></div>
                 </div>
                 <div class="diag-stat-card">
                   <span class="diag-stat-label" data-i18n="lb_status">STATUS</span>

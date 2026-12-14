@@ -74,6 +74,8 @@ const MIRRORED_FILES = [
   "scripts/maze-bridge.js",
   "scripts/codex-play.js",
   "scripts/maze-external-mcp.js",
+  "scripts/maze-pi-runner.js",
+  "scripts/maze-pi-guard-extension.mjs",
   "scripts/maze-play.js",
   "scripts/maze-codex-tool-guard.js",
   "scripts/maze-mcp-client.js",

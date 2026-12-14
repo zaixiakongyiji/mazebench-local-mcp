@@ -757,6 +757,7 @@ function sendFile(request, response, filePath, contentType) {
 }
 
 const { ExternalPlayService } = require("./external-play");
+const { PiRunnerManager } = require("./pi-runner-manager");
 
 const externalPlay = new ExternalPlayService({
   port: PORT,
@@ -764,6 +765,36 @@ const externalPlay = new ExternalPlayService({
   defaultMaxActions: Number(process.env.MAZEBENCH_MAX_ACTIONS || 256),
   worldBundleProvider: () => buildGameWorldBundle("maze")
 });
+
+const piRunnerManager = new PiRunnerManager({
+  externalPlay,
+  rootDir: ROOT_DIR
+});
+
+// 将 ExternalPlayService 生命周期事件（取消/删除/停机）绑定到 PiRunnerManager，避免孤儿进程与临时凭据残留
+function bindPiRunnerLifecycle(targetExternalPlay, targetManager) {
+  if (!targetExternalPlay || !targetManager || typeof targetExternalPlay.registerLifecycleListener !== "function") {
+    return;
+  }
+  targetExternalPlay.registerLifecycleListener((event) => {
+    if (!event || !event.type) return;
+    if (event.type === "run_cancelled" || event.type === "run_deleted") {
+      return targetManager.stopRun(event.runId);
+    }
+    if (event.type === "group_cancelled" || event.type === "group_deleted") {
+      return targetManager.stopGroup(event.groupId);
+    }
+    if (event.type === "shutdown") {
+      if (event.sync) {
+        targetManager.stopAllSync();
+        return;
+      }
+      return targetManager.stopAll();
+    }
+  });
+}
+
+bindPiRunnerLifecycle(externalPlay, piRunnerManager);
 
 const {
   renderAgentPage,
@@ -810,6 +841,7 @@ const { handleRequest } = createRequestRouter({
   getLevelState,
   gamesDir: GAMES_DIR,
   loadJson,
+  piRunnerManager,
   publicFileRoutes: PUBLIC_FILE_ROUTES,
   readJsonBody,
   remote,
@@ -910,7 +942,9 @@ function createServerApp(options = {}) {
     worldMaps
   });
   const customExternalPlay = options.externalPlay || externalPlay;
-  const customPiRunnerManager = options.piRunnerManager || null;
+  const customPiRunnerManager = options.piRunnerManager !== undefined
+    ? options.piRunnerManager
+    : (options.externalPlay ? null : piRunnerManager);
   const router = createRequestRouter({
     agentRuns: customAgentRuns,
     buildMazePreviewData,
@@ -969,6 +1003,7 @@ module.exports = {
   createServerApp,
   defaultLevelIdForGame,
   externalPlay,
+  piRunnerManager,
   getGame,
   getLevel,
   getLevelState,
