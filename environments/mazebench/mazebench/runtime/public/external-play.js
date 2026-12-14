@@ -564,10 +564,19 @@
       cancelButton.addEventListener("click", async () => {
         cancelButton.disabled = true;
         try {
-          const response = await fetch(`/api/external-play/groups/${encodeURIComponent(group.group_id)}/cancel`, { method: "POST" });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const response = await fetch(`/api/external-play/groups/${encodeURIComponent(group.group_id)}/cancel`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}"
+          });
+          if (!response.ok) {
+            const errData = await response.json().catch(() => ({}));
+            throw new Error(errData.error || errData.message || `HTTP ${response.status}`);
+          }
           group = await response.json();
           render();
+        } catch (err) {
+          alert((isZh() ? "取消运行组失败: " : "Failed to cancel run group: ") + (err?.message || String(err)));
         } finally {
           cancelButton.disabled = false;
         }
@@ -1574,10 +1583,7 @@
       let summary = initialSummary;
       if (!summary) {
         try {
-          const authHeaders = viewerToken ? { Authorization: `Bearer ${viewerToken}` } : {};
-          const res = await fetch(`/api/external-play/runs/${encodeURIComponent(runId)}/summary`, {
-            headers: authHeaders
-          });
+          const res = await viewerFetch(`/api/external-play/runs/${encodeURIComponent(runId)}/summary`);
           if (res.ok) summary = await res.json();
         } catch (_e) {}
       }
@@ -1681,6 +1687,51 @@
         isPaused = true;
         stopAutoPlay();
         seekToStep(0);
+      });
+    }
+
+    // 拦截 summary.json 下载，走带鉴权的内存数据或 viewerFetch 生成 Blob 下载
+    const summaryJsonLink = document.getElementById("summary-json-link");
+    if (summaryJsonLink) {
+      summaryJsonLink.addEventListener("click", async (e) => {
+        e.preventDefault();
+        try {
+          let payload = currentSummaryData;
+          if (!payload) {
+            const res = await viewerFetch(`/api/external-play/runs/${encodeURIComponent(runId)}/summary`);
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status}`);
+            }
+            payload = await res.json();
+            currentSummaryData = payload;
+          }
+          const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+          const blobUrl = URL.createObjectURL(blob);
+          const tempLink = document.createElement("a");
+          tempLink.href = blobUrl;
+          tempLink.download = "summary.json";
+          if (tempLink.style) tempLink.style.display = "none";
+          if (document.body && typeof document.body.appendChild === "function") {
+            document.body.appendChild(tempLink);
+          }
+          tempLink.click();
+          if (typeof tempLink.remove === "function") {
+            tempLink.remove();
+          }
+          setTimeout(() => {
+            try {
+              URL.revokeObjectURL(blobUrl);
+            } catch (_err) {}
+          }, 0);
+        } catch (err) {
+          const isZh = Boolean(window.i18n?.isZh ? window.i18n.isZh() : window.MazeBenchI18n?.isZh?.());
+          const msg = (isZh ? "下载 summary.json 失败: " : "Failed to download summary.json: ") + (err?.message || String(err));
+          if (typeof alert === "function") {
+            alert(msg);
+          } else {
+            console.warn(msg);
+          }
+        }
       });
     }
 

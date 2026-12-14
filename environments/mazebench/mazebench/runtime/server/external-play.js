@@ -2,7 +2,6 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
-const { StringDecoder } = require("node:string_decoder");
 const {
   validateJournalRecord,
   validateActionRecord,
@@ -26,6 +25,9 @@ const {
   buildRunInstructions,
   normalizeModelName
 } = require("./external-run-instructions");
+const { browserHostForBind } = require("./network");
+const { invalidateNoveltyCache } = require("./run-rankings");
+const { computeNoveltyFromActionRecords, forEachJsonLineSync } = require("./jsonl-utils");
 
 function getBridge() {
   return require("../scripts/maze-bridge");
@@ -38,6 +40,32 @@ const HEARTBEAT_INTERVAL_MS = 10000;
 const PROJECTION_WAIT_TIMEOUT_MS = 500;
 const CONTROLLER_TOKEN_TTL_MS = 24 * 3600 * 1000; // 24 hours
 const VIEWER_TOKEN_TTL_MS = 2 * 3600 * 1000; // 2 hours
+const RESUME_REQUEST_RETENTION_MS = 60 * 60 * 1000; // 1 hour
+const MAX_RESUME_REQUESTS = 500;
+const MAX_CLAIM_HISTORY = 1000;
+const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const EXTERNAL_RUN_ID_PATTERN = /^ext-[a-z0-9][a-z0-9_-]{0,123}$/i;
+
+function timingSafeEqualString(left, right) {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  const leftBuf = Buffer.from(left, "utf8");
+  const rightBuf = Buffer.from(right, "utf8");
+  if (leftBuf.length !== rightBuf.length) return false;
+  return crypto.timingSafeEqual(leftBuf, rightBuf);
+}
+
+function resolveExternalRunDir(runsDir, runId) {
+  if (typeof runId !== "string" || !EXTERNAL_RUN_ID_PATTERN.test(runId)) {
+    return null;
+  }
+  const resolvedBase = path.resolve(runsDir);
+  const resolvedTarget = path.resolve(resolvedBase, runId);
+  const basePrefix = resolvedBase.endsWith(path.sep) ? resolvedBase : `${resolvedBase}${path.sep}`;
+  if (resolvedTarget === resolvedBase || !resolvedTarget.startsWith(basePrefix)) {
+    return null;
+  }
+  return resolvedTarget;
+}
 
 function isPlayableWorldBundle(bundle) {
   return Boolean(
@@ -104,34 +132,6 @@ function pidAlive(pid) {
   } catch (e) {
     if (e.code === "EPERM") return true;
     return false;
-  }
-}
-
-function forEachFileJsonLineSync(filePath, onLine) {
-  if (!filePath || !fs.existsSync(filePath)) return;
-  const fd = fs.openSync(filePath, "r");
-  try {
-    const buffer = Buffer.alloc(1024 * 1024);
-    // 保留跨块的 UTF-8 字节，避免中文或 emoji 被替换为乱码。
-    const decoder = new StringDecoder("utf8");
-    let endsWithNewline = false;
-    let carry = "";
-    let bytes = 0;
-    while ((bytes = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
-      endsWithNewline = buffer[bytes - 1] === 10;
-      const chunk = carry + decoder.write(buffer.subarray(0, bytes));
-      const lines = chunk.split("\n");
-      carry = lines.pop() || "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed) onLine(trimmed);
-      }
-    }
-    const trimmedCarry = (carry + decoder.end()).trim();
-    if (trimmedCarry) onLine(trimmedCarry);
-    return endsWithNewline;
-  } finally {
-    fs.closeSync(fd);
   }
 }
 
@@ -216,9 +216,12 @@ class ExternalPlayService {
     this.serverPort = options.port || 3000;
     this.serverHost = options.host || "127.0.0.1";
     this.defaultMaxActions = options.defaultMaxActions || 256;
+    this._serverJsonEnabled = true;
+    this._cleanupTimer = null;
   }
 
-  async initialize() {
+  async initialize(options = {}) {
+    this._serverJsonEnabled = options.writeServerJson !== false;
     this.dataHome = this.options.dataHome || resolveDataHome();
     this.runsDir = path.join(this.dataHome, "external-runs");
     this.groupsDir = path.join(this.dataHome, "external-groups");
@@ -262,8 +265,27 @@ class ExternalPlayService {
     await this._recoverActiveRuns();
     this._refreshClaimState();
 
-    // 6. Mark READY and write initial server.json
+    // 7. 启动低频后台清理，避免长期运行积累过期审批与凭据
+    if (this._cleanupTimer) {
+      clearInterval(this._cleanupTimer);
+    }
+    this._cleanupTimer = setInterval(() => {
+      this._cleanExpiredResumeRequests();
+      this._cleanExpiredControllerTokens();
+    }, CLEANUP_INTERVAL_MS);
+    if (this._cleanupTimer.unref) this._cleanupTimer.unref();
+
+    // 8. Mark READY and write initial server.json (when enabled)
     this.serviceState = "READY";
+    this._writeServerJson();
+  }
+
+  publishListeningPort(port) {
+    const parsedPort = Number(port);
+    if (Number.isInteger(parsedPort) && parsedPort > 0) {
+      this.serverPort = parsedPort;
+    }
+    this._serverJsonEnabled = true;
     this._writeServerJson();
   }
 
@@ -309,7 +331,8 @@ class ExternalPlayService {
   }
 
   _writeServerJson() {
-    const displayHost = this.serverHost === "0.0.0.0" || this.serverHost === "::" ? "localhost" : this.serverHost;
+    if (!this._serverJsonEnabled) return;
+    const displayHost = browserHostForBind(this.serverHost);
     const url = `http://${displayHost}:${this.serverPort}`;
     const payload = {
       pid: process.pid,
@@ -324,18 +347,29 @@ class ExternalPlayService {
       started_at: new Date().toISOString()
     };
 
-    const tempPath = `${this.serverJsonPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
-    fs.renameSync(tempPath, this.serverJsonPath);
+    const tempPath = `${this.serverJsonPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+      fs.renameSync(tempPath, this.serverJsonPath);
+    } finally {
+      if (fs.existsSync(tempPath)) {
+        try { fs.rmSync(tempPath, { force: true }); } catch (_e) {}
+      }
+    }
 
     if (process.env.MAZEBENCH_STATE_FILE && process.env.MAZEBENCH_STATE_FILE !== this.serverJsonPath) {
+      const stateFile = process.env.MAZEBENCH_STATE_FILE;
+      const stateTmp = `${stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
       try {
-        const stateFile = process.env.MAZEBENCH_STATE_FILE;
-        const stateTmp = `${stateFile}.${process.pid}.tmp`;
         fs.mkdirSync(path.dirname(stateFile), { recursive: true });
         fs.writeFileSync(stateTmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
         fs.renameSync(stateTmp, stateFile);
-      } catch (_err) {}
+      } catch (_err) {
+      } finally {
+        if (fs.existsSync(stateTmp)) {
+          try { fs.rmSync(stateTmp, { force: true }); } catch (_e) {}
+        }
+      }
     }
   }
 
@@ -527,7 +561,7 @@ class ExternalPlayService {
 
   async handleControllerSession(nonce, clientInfo = {}, options = {}) {
     // 阶段 0：只读预检 bootstrap nonce，阻断非法请求作为状态预言机或未授权清理绑定
-    if (!nonce || nonce !== this.mcpBootstrapNonce) {
+    if (!nonce || !timingSafeEqualString(String(nonce), this.mcpBootstrapNonce)) {
       throw { status: 403, code: "FORBIDDEN", message: "Invalid mcp bootstrap nonce" };
     }
 
@@ -575,7 +609,7 @@ class ExternalPlayService {
 
     return await this.credentialMutex.withLock(async () => {
       // 阶段 B：锁内再次核实 nonce，防止并发竞争被其他请求消费
-      if (!nonce || nonce !== this.mcpBootstrapNonce) {
+      if (!nonce || !timingSafeEqualString(String(nonce), this.mcpBootstrapNonce)) {
         throw { status: 403, code: "FORBIDDEN", message: "Invalid mcp bootstrap nonce" };
       }
 
@@ -588,6 +622,7 @@ class ExternalPlayService {
       }
 
       // 校验全部通过后，才轮转 nonce 并落盘
+      this._cleanExpiredControllerTokens();
       this.mcpBootstrapNonce = crypto.randomBytes(32).toString("hex");
       this._writeServerJson();
       const controllerId = `${declaredCli.slice(0, 80)}-${crypto.randomUUID().slice(0, 8)}`;
@@ -643,6 +678,15 @@ class ExternalPlayService {
     return `${body}.${sig}`;
   }
 
+  _cleanExpiredControllerTokens() {
+    const now = Date.now();
+    for (const [token, info] of this.controllerTokens.entries()) {
+      if (info.instanceId !== this.instanceId || now - (info.renewedAt || info.createdAt) > CONTROLLER_TOKEN_TTL_MS) {
+        this.controllerTokens.delete(token);
+      }
+    }
+  }
+
   validateViewerToken(token, runId) {
     if (!token) return false;
     const cleanToken = token.replace(/^Bearer\s+/i, "").trim();
@@ -650,7 +694,7 @@ class ExternalPlayService {
     if (parts.length !== 2) return false;
     const [body, sig] = parts;
     const expectedSig = crypto.createHmac("sha256", this.viewerKey).update(body).digest("base64url");
-    if (sig !== expectedSig) return false;
+    if (!timingSafeEqualString(sig, expectedSig)) return false;
 
     try {
       const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
@@ -821,49 +865,96 @@ class ExternalPlayService {
     return this.getGroup(groupId);
   }
 
-  async deleteGroup(groupId) {
-    const group = this.getGroup(groupId);
-    if (!group) throw { status: 404, code: "NOT_FOUND", message: `Run group not found: ${groupId}` };
-    await Promise.all(group.entries.map(async (entry) => {
-      const run = this.getRun(entry.run_id);
-      if (run && !TERMINAL_STATUSES.has(run.status)) {
-        try {
-          await run.cancelRun();
-        } catch (_err) {
-          // ignore error if cancel fails
-        }
-      }
+  async _deleteRunLocked(runId) {
+    const run = this.getRun(runId);
+    const resolvedRunDir = run?.runDir || resolveExternalRunDir(this.runsDir, runId);
 
-      for (const [ctrlId, boundRunId] of this.controllerRunBindings.entries()) {
-        if (boundRunId === entry.run_id) {
-          this.controllerRunBindings.delete(ctrlId);
+    if (run) {
+      await run.sessionMutex.withLock(async () => {
+        run._deleted = true;
+        run.cleanup();
+        for (const subscriber of run.subscribers) {
+          try {
+            subscriber.end();
+          } catch (_e) {}
         }
-      }
+        run.subscribers.clear();
+      });
+    }
 
-      for (const [reqId, req] of this.resumeRequests.entries()) {
-        if (req.runId === entry.run_id) {
-          this.resumeRequests.delete(reqId);
+    for (const [ctrlId, boundRunId] of this.controllerRunBindings.entries()) {
+      if (boundRunId === runId) {
+        this.controllerRunBindings.delete(ctrlId);
+      }
+    }
+
+    for (const [reqId, req] of this.resumeRequests.entries()) {
+      if (req.runId === runId) {
+        this.resumeRequests.delete(reqId);
+        if (this.controllerResumeIndex.get(req.controllerId) === reqId) {
           this.controllerResumeIndex.delete(req.controllerId);
         }
       }
+    }
 
-      if (run) {
-        run._deleted = true;
-        this.runs.delete(run.runId);
-        if (fs.existsSync(run.runDir)) {
-          fs.rmSync(run.runDir, { recursive: true, force: true });
-        }
-      } else {
-        const runDir = path.join(this.runsDir, entry.run_id);
-        if (fs.existsSync(runDir)) {
-          fs.rmSync(runDir, { recursive: true, force: true });
+    for (const [cacheKey, cached] of this.claimHistory.entries()) {
+      const cachedRunId = cached?.result?.run_id || cached?.runId;
+      if (cachedRunId === runId) {
+        this.claimHistory.delete(cacheKey);
+      }
+    }
+
+    this.runs.delete(runId);
+    if (resolvedRunDir) {
+      if (fs.existsSync(resolvedRunDir)) {
+        fs.rmSync(resolvedRunDir, { recursive: true, force: true });
+      }
+      invalidateNoveltyCache(resolvedRunDir);
+    }
+  }
+
+  async deleteRun(runId) {
+    const validatedDir = resolveExternalRunDir(this.runsDir, runId);
+    if (!validatedDir) {
+      throw { status: 400, code: "INVALID_ARGUMENT", message: `Invalid external run id: ${runId}` };
+    }
+
+    return await this.admissionMutex.withLock(async () => {
+      await this._deleteRunLocked(runId);
+
+      // 若被删 run 属于未完成运行组，先标记席位取消再触发组状态更新，防止运行组永久卡在 running
+      for (const record of this.groupStore.groups.values()) {
+        if (!record.result && record.manifest.entries.some((entry) => entry.run_id === runId)) {
+          this.groupStore.markEntryFailed(runId, { outcome: "cancelled", status: "cancelled" });
+          try {
+            this.groupStore.onRunChanged(runId);
+          } catch (groupErr) {
+            console.error(`Failed to update run group after deleting run ${runId}:`, groupErr);
+          }
+          break;
         }
       }
-    }));
 
-    this.groupStore.remove(groupId);
-    this._refreshClaimState();
-    return { deleted: true, group_id: groupId };
+      this._refreshClaimState();
+      return { id: runId, deleted: true };
+    });
+  }
+
+  async deleteGroup(groupId) {
+    return await this.admissionMutex.withLock(async () => {
+      const record = this.groupStore.get(groupId);
+      if (!record) {
+        throw { status: 404, code: "NOT_FOUND", message: `Run group not found: ${groupId}` };
+      }
+
+      for (const entry of record.manifest.entries) {
+        await this._deleteRunLocked(entry.run_id);
+      }
+
+      this.groupStore.remove(groupId);
+      this._refreshClaimState();
+      return { deleted: true, group_id: groupId };
+    });
   }
 
   async claimRun(controllerInfo, args = {}, operationId = null, abortSignal = null) {
@@ -923,9 +1014,31 @@ class ExternalPlayService {
       const result = await run.start(controllerInfo, opId, abortSignal, { modelName });
       this.controllerRunBindings.set(controllerInfo.controllerId, run.runId);
       this._refreshClaimState();
-      this.claimHistory.set(claimCacheKey, { fingerprint, result });
+      this._recordClaimHistory(claimCacheKey, { fingerprint, result });
       return result;
     });
+  }
+
+  _recordClaimHistory(cacheKey, entry) {
+    if (this.claimHistory.has(cacheKey)) {
+      this.claimHistory.delete(cacheKey);
+    }
+    if (this.claimHistory.size >= MAX_CLAIM_HISTORY) {
+      for (const [key, cached] of this.claimHistory.entries()) {
+        const runId = cached?.result?.run_id || cached?.runId;
+        const cachedRun = runId ? this.getRun(runId) : null;
+        if (!cachedRun || TERMINAL_STATUSES.has(cachedRun.status)) {
+          this.claimHistory.delete(key);
+        }
+        if (this.claimHistory.size < MAX_CLAIM_HISTORY) break;
+      }
+      while (this.claimHistory.size >= MAX_CLAIM_HISTORY) {
+        const oldestKey = this.claimHistory.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.claimHistory.delete(oldestKey);
+      }
+    }
+    this.claimHistory.set(cacheKey, entry);
   }
 
   async claimOrAttachRun(controllerInfo, args = {}, operationId = null, abortSignal = null) {
@@ -937,12 +1050,36 @@ class ExternalPlayService {
     for (const [id, req] of this.resumeRequests.entries()) {
       if (req.status === "pending" && req.expiresAt <= now) {
         req.status = "expired";
+        req.finishedAt = now;
+      }
+      if (req.status !== "pending") {
+        const run = this.getRun(req.runId);
+        const canEvict = req.status === "approved"
+          ? ((!run || TERMINAL_STATUSES.has(run.status)) && now - (req.finishedAt || req.expiresAt) > RESUME_REQUEST_RETENTION_MS)
+          : (now - (req.finishedAt || req.expiresAt) > RESUME_REQUEST_RETENTION_MS);
+        if (canEvict) {
+          this.resumeRequests.delete(id);
+          if (this.controllerResumeIndex.get(req.controllerId) === id) {
+            this.controllerResumeIndex.delete(req.controllerId);
+          }
+        }
+      }
+    }
+    if (this.resumeRequests.size > MAX_RESUME_REQUESTS) {
+      for (const [id, req] of this.resumeRequests.entries()) {
+        if (this.resumeRequests.size <= MAX_RESUME_REQUESTS) break;
+        if (req.status !== "pending") {
+          this.resumeRequests.delete(id);
+          if (this.controllerResumeIndex.get(req.controllerId) === id) {
+            this.controllerResumeIndex.delete(req.controllerId);
+          }
+        }
       }
     }
   }
 
   _formatResumePendingResponse(req, run) {
-    const host = `${this.serverHost}:${this.serverPort}`;
+    const host = `${browserHostForBind(this.serverHost)}:${this.serverPort}`;
     const reviewUrl = `http://${host}/external-play/${run.runId}#resume`;
     return {
       status: "pending_approval",
@@ -1075,7 +1212,7 @@ class ExternalPlayService {
       result.push({
         request_id: req.id,
         run_id: req.runId,
-        entry_id: run.manifest?.group_entry_id || null,
+        entry_id: run.manifest?.entry_id || null,
         group_id: run.manifest?.group_id || null,
         model_name: run.modelName,
         declared_cli: req.declaredCli,
@@ -1201,11 +1338,13 @@ class ExternalPlayService {
       this.controllerRunBindings.set(req.controllerId, run.runId);
 
       req.status = "approved";
+      req.finishedAt = Date.now();
       req.approvedLease = leaseResult;
 
       for (const [otherId, otherReq] of this.resumeRequests.entries()) {
         if (otherId !== requestId && otherReq.runId === run.runId && otherReq.status === "pending") {
           otherReq.status = "superseded";
+          otherReq.finishedAt = Date.now();
         }
       }
 
@@ -1228,6 +1367,7 @@ class ExternalPlayService {
       throw { status: 409, code: "CONFLICT", message: `Resume request is already ${req.status}` };
     }
     req.status = "rejected";
+    req.finishedAt = Date.now();
     this.controllerResumeIndex.delete(req.controllerId);
     return {
       status: "rejected",
@@ -1257,6 +1397,10 @@ class ExternalPlayService {
 
   shutdown() {
     this.serviceState = "SHUTDOWN";
+    if (this._cleanupTimer) {
+      clearInterval(this._cleanupTimer);
+      this._cleanupTimer = null;
+    }
     for (const [, run] of this.runs.entries()) {
       run.cleanup();
     }
@@ -1327,6 +1471,8 @@ class RunInstance {
 
     // In-memory runtime session
     this.gameSession = null;
+    this.visitedLevels = null;
+    this.collectedGemCount = null;
     this.subscribers = new Set(); // SSE subscribers: res objects
     this.watermarkWaiters = []; // { targetSeq, resolve }
 
@@ -1394,8 +1540,36 @@ class RunInstance {
     if (hasWorldBundlePayload(candidate) && !isPlayableWorldBundle(candidate)) {
       throw new Error(`Frozen world bundle for run ${this.runId} is incomplete or malformed`);
     }
-    this.worldBundle = isPlayableWorldBundle(candidate) ? candidate : null;
-    return this.worldBundle;
+    const bundle = isPlayableWorldBundle(candidate) ? candidate : null;
+    // 终态局按需读取后不再常驻内存，避免大量历史局长期占用堆空间
+    if (!TERMINAL_STATUSES.has(this.status)) {
+      this.worldBundle = bundle;
+    }
+    return bundle;
+  }
+
+  _releaseTerminalMemoryIfReady() {
+    if (!TERMINAL_STATUSES.has(this.status) || !fs.existsSync(this.summaryPath)) {
+      return;
+    }
+    if (this.gameSession?.visitedLevels) {
+      this.visitedLevels = new Set(this.gameSession.visitedLevels);
+    } else if (!this.visitedLevels) {
+      this.visitedLevels = this.startedAt
+        ? new Set([this.currentViewerState?.current_room || "level_HxI"])
+        : new Set();
+    }
+    if (this.gameSession?.collectedGemIds) {
+      this.collectedGemCount = this.gameSession.collectedGemIds.size;
+    } else if (!Number.isFinite(this.collectedGemCount)) {
+      this.collectedGemCount = Array.isArray(this.currentViewerState?.collected_gems)
+        ? this.currentViewerState.collected_gems.length
+        : 0;
+    }
+    this.gameSession = null;
+    this.worldBundle = undefined;
+    this.operationIndex.clear();
+    this.eventRecords = [];
   }
 
   _createGameSession() {
@@ -1760,7 +1934,7 @@ class RunInstance {
       if (!actionRecords) {
         actionRecords = [];
         // 结算也使用分块读取，避免长局日志超过单个字符串的长度上限。
-        forEachFileJsonLineSync(this.journalPath, (line) => {
+        forEachJsonLineSync(this.journalPath, (line) => {
           try {
             const record = JSON.parse(line);
             if (record.type === "action_committed" && record.action_record) {
@@ -1779,7 +1953,7 @@ class RunInstance {
           } else {
             let existingCount = 0;
             let allMatch = true;
-            const endsWithNewline = forEachFileJsonLineSync(this.actionsPath, (line) => {
+            const endsWithNewline = forEachJsonLineSync(this.actionsPath, (line) => {
               // 每条投影必须与权威 WAL 完全一致，首尾序号不能证明中间内容有效。
               if (existingCount >= actionRecords.length || line !== JSON.stringify(actionRecords[existingCount])) {
                 allMatch = false;
@@ -1793,7 +1967,7 @@ class RunInstance {
         }
       }
       if (!isActionsValid) {
-        const tmpPath = `${this.actionsPath}.tmp-${Date.now()}`;
+        const tmpPath = `${this.actionsPath}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
         const fd = fs.openSync(tmpPath, "w");
         try {
           for (const a of actionRecords) {
@@ -1802,7 +1976,13 @@ class RunInstance {
         } finally {
           fs.closeSync(fd);
         }
-        fs.renameSync(tmpPath, this.actionsPath);
+        try {
+          fs.renameSync(tmpPath, this.actionsPath);
+        } finally {
+          if (fs.existsSync(tmpPath)) {
+            try { fs.rmSync(tmpPath, { force: true }); } catch (_cleanupErr) {}
+          }
+        }
       }
     } catch (reconcileErr) {
       console.warn(`[Run ${this.runId}] Failed to reconcile actions.jsonl from WAL:`, reconcileErr);
@@ -1813,31 +1993,70 @@ class RunInstance {
     try {
       if (!fs.existsSync(this.journalPath)) return;
 
+      this.operationIndex.clear();
+      this.actionRecords = [];
+      this.eventRecords = [];
+      this.lastJournalSeq = 0;
+      this.projectedJournalSeq = 0;
+      this.lastActionSeq = 0;
+      this.lastEventId = 0;
+      this.gameSession = null;
+
       const actionRecords = [];
       let expectedSeq = 1;
-      forEachFileJsonLineSync(this.journalPath, (line) => {
-        const record = JSON.parse(line);
-        if (!validateJournalRecord(record)) {
-          throw new Error(`Corrupt journal record at seq ${expectedSeq}: ` + JSON.stringify(validateJournalRecord.errors));
-        }
-        if (record.journal_seq !== expectedSeq) {
-          throw new Error(`Non-contiguous journal seq: expected ${expectedSeq}, got ${record.journal_seq}`);
-        }
+      let lastReconstructedState = null;
+      let lastReconstructedHash = null;
 
-        this.lastJournalSeq = record.journal_seq;
-        this.projectedJournalSeq = record.journal_seq;
+      try {
+        // 单遍流式扫描 WAL：同时完成结构校验、内存状态投影与 replayFast 状态哈希验证
+        forEachJsonLineSync(this.journalPath, (line) => {
+          const record = JSON.parse(line);
+          if (!validateJournalRecord(record)) {
+            throw new Error(`Corrupt journal record at seq ${expectedSeq}: ` + JSON.stringify(validateJournalRecord.errors));
+          }
+          if (record.journal_seq !== expectedSeq) {
+            throw new Error(`Non-contiguous journal seq: expected ${expectedSeq}, got ${record.journal_seq}`);
+          }
 
-        if (record.operation_id) {
-          this.operationIndex.set(record.operation_id, record);
+          this.lastJournalSeq = record.journal_seq;
+          this.projectedJournalSeq = record.journal_seq;
+
+          if (record.operation_id) {
+            this.operationIndex.set(record.operation_id, record);
+          }
+
+          this._applyJournalRecord(record);
+
+          if (record.type === "action_committed" && record.action_record) {
+            actionRecords.push(record.action_record);
+            if (!this.gameSession) {
+              this.gameSession = this._createGameSession();
+              this.gameSession.replayFast = true;
+            }
+            getBridge().handleCommand(this.gameSession, record.action_record.message);
+            const reconstructedState = extractViewerState(
+              this.gameSession,
+              record.action_seq,
+              this.worldBundleDigest
+            );
+            const reconstructedHash = computeViewerStateHash(reconstructedState);
+            if (
+              reconstructedHash !== record.viewer_state_hash
+              || reconstructedHash !== record.action_record.after_state_hash
+            ) {
+              throw new Error(`Projection reconciliation failed at action ${record.action_seq}`);
+            }
+            lastReconstructedState = reconstructedState;
+            lastReconstructedHash = reconstructedHash;
+          }
+
+          expectedSeq += 1;
+        });
+      } finally {
+        if (this.gameSession) {
+          this.gameSession.replayFast = false;
         }
-
-        if (record.type === "action_committed" && record.action_record) {
-          actionRecords.push(record.action_record);
-        }
-
-        this._applyJournalRecord(record);
-        expectedSeq += 1;
-      });
+      }
 
       // Always reconcile actions.jsonl against authoritative WAL actionRecords
       this._reconcileActionsJsonl(actionRecords);
@@ -1850,14 +2069,38 @@ class RunInstance {
         } catch (_e) {}
       }
       if (!this.baseViewerState) {
-        const baseSession = this._createGameSession();
+        const baseSession = !this.gameSession && actionRecords.length === 0
+          ? (this.gameSession = this._createGameSession())
+          : this._createGameSession();
         this.baseViewerState = extractViewerState(baseSession, 0, this.worldBundleDigest);
         this.baseViewerStateDigest = computeViewerStateHash(this.baseViewerState);
         fs.writeFileSync(this.baseViewerStatePath, JSON.stringify(this.baseViewerState, null, 2), "utf8");
       }
 
-      // Reconstruct game session
-      this._reconstructGameSession();
+      if (!this.gameSession && !TERMINAL_STATUSES.has(this.status)) {
+        this.gameSession = this._createGameSession();
+      }
+
+      if (this.gameSession) {
+        this.visitedLevels = new Set(this.gameSession.visitedLevels || []);
+        this.collectedGemCount = this.gameSession.collectedGemIds ? this.gameSession.collectedGemIds.size : 0;
+        if (lastReconstructedState && this.lastActionSeq > 0) {
+          this.currentViewerState = lastReconstructedState;
+          this.currentViewerStateHash = lastReconstructedHash;
+        } else {
+          this.currentViewerState = extractViewerState(this.gameSession, this.lastActionSeq, this.worldBundleDigest);
+          this.currentViewerStateHash = computeViewerStateHash(this.currentViewerState);
+        }
+      } else {
+        this.visitedLevels = this.startedAt
+          ? new Set([this.baseViewerState?.current_room || "level_HxI"])
+          : new Set();
+        this.collectedGemCount = 0;
+        this.currentViewerState = this.baseViewerState;
+        this.currentViewerStateHash = this.baseViewerStateDigest;
+      }
+
+      this._releaseTerminalMemoryIfReady();
     } catch (err) {
       this.cleanup();
       throw err;
@@ -1867,30 +2110,50 @@ class RunInstance {
   _reconstructGameSession() {
     this.gameSession = this._createGameSession();
 
-    if (!fs.existsSync(this.journalPath)) return;
-    // 重建游戏状态时逐条重放，保留每一步的状态哈希校验。
-    forEachFileJsonLineSync(this.journalPath, (line) => {
-      const record = JSON.parse(line);
-      if (record.type === "action_committed") {
-        const msg = record.action_record.message;
-        getBridge().handleCommand(this.gameSession, msg);
-        const reconstructedState = extractViewerState(
-          this.gameSession,
-          record.action_seq,
-          this.worldBundleDigest
-        );
-        const reconstructedHash = computeViewerStateHash(reconstructedState);
-        if (
-          reconstructedHash !== record.viewer_state_hash
-          || reconstructedHash !== record.action_record.after_state_hash
-        ) {
-          throw new Error(`Projection reconciliation failed at action ${record.action_seq}`);
+    if (!fs.existsSync(this.journalPath)) {
+      this.visitedLevels = new Set(this.gameSession.visitedLevels || []);
+      this.collectedGemCount = this.gameSession.collectedGemIds ? this.gameSession.collectedGemIds.size : 0;
+      return;
+    }
+    // 重建游戏状态时开启 replayFast，跳过被丢弃的中间画面渲染，保留每一步状态哈希校验。
+    this.gameSession.replayFast = true;
+    let lastReconstructedState = null;
+    let lastReconstructedHash = null;
+    try {
+      forEachJsonLineSync(this.journalPath, (line) => {
+        const record = JSON.parse(line);
+        if (record.type === "action_committed") {
+          const msg = record.action_record.message;
+          getBridge().handleCommand(this.gameSession, msg);
+          const reconstructedState = extractViewerState(
+            this.gameSession,
+            record.action_seq,
+            this.worldBundleDigest
+          );
+          const reconstructedHash = computeViewerStateHash(reconstructedState);
+          if (
+            reconstructedHash !== record.viewer_state_hash
+            || reconstructedHash !== record.action_record.after_state_hash
+          ) {
+            throw new Error(`Projection reconciliation failed at action ${record.action_seq}`);
+          }
+          lastReconstructedState = reconstructedState;
+          lastReconstructedHash = reconstructedHash;
         }
-      }
-    });
+      });
+    } finally {
+      this.gameSession.replayFast = false;
+    }
 
-    this.currentViewerState = extractViewerState(this.gameSession, this.lastActionSeq, this.worldBundleDigest);
-    this.currentViewerStateHash = computeViewerStateHash(this.currentViewerState);
+    this.visitedLevels = new Set(this.gameSession.visitedLevels || []);
+    this.collectedGemCount = this.gameSession.collectedGemIds ? this.gameSession.collectedGemIds.size : 0;
+    if (lastReconstructedState && this.lastActionSeq > 0) {
+      this.currentViewerState = lastReconstructedState;
+      this.currentViewerStateHash = lastReconstructedHash;
+    } else {
+      this.currentViewerState = extractViewerState(this.gameSession, this.lastActionSeq, this.worldBundleDigest);
+      this.currentViewerStateHash = computeViewerStateHash(this.currentViewerState);
+    }
   }
 
   async handleServerRestart() {
@@ -2364,8 +2627,17 @@ class RunInstance {
         return mcpErrorResult;
       }
 
-      const beforeState = extractViewerState(this.gameSession, this.lastActionSeq, this.worldBundleDigest);
-      const beforeStateHash = computeViewerStateHash(beforeState);
+      const hasCachedBefore = Boolean(
+        this.currentViewerState
+        && this.currentViewerState.action_seq === this.lastActionSeq
+        && this.currentViewerStateHash
+      );
+      const beforeState = hasCachedBefore
+        ? this.currentViewerState
+        : extractViewerState(this.gameSession, this.lastActionSeq, this.worldBundleDigest);
+      const beforeStateHash = hasCachedBefore
+        ? this.currentViewerStateHash
+        : computeViewerStateHash(beforeState);
 
       let bridgeResult;
       try {
@@ -2408,7 +2680,10 @@ class RunInstance {
       this.currentViewerState = afterState;
       this.currentViewerStateHash = afterStateHash;
 
-      const viewerTransition = buildViewerTransition(beforeState, afterState, tool, bridgeResult);
+      const viewerTransition = buildViewerTransition(beforeState, afterState, tool, bridgeResult, {
+        beforeHash: beforeStateHash,
+        afterHash: afterStateHash
+      });
       const sanitizedStatus = buildSanitizedStatus(this.gameSession);
 
       // Build Action Record V1 with 64KB blob overflow protection
@@ -2553,25 +2828,26 @@ class RunInstance {
     setImmediate(async () => {
       if (this._deleted) return;
       try {
-        // 结算前确保 actions.jsonl 完整对齐权威 WAL，杜绝副本写入缺失导致结算指标偏离
-        this._reconcileActionsJsonl();
-
-        // Build summary
-        const summary = SummaryBuilder.buildSummary(this, outcome);
-        const summaryStr = JSON.stringify(summary, null, 2);
-        this._writeSummaryAtomically(summaryStr);
-        const summaryDigest = crypto.createHash("sha256").update(summaryStr, "utf8").digest("hex");
-
-        const finalResponse = {
-          run_id: this.runId,
-          outcome,
-          ended: true,
-          summary_digest: summaryDigest,
-          summary_url: `/api/external-play/runs/${encodeURIComponent(this.runId)}/summary`
-        };
-
         await this.sessionMutex.withLock(async () => {
+          if (this._deleted) return;
           if (["won", "action_limit", "timed_out", "cancelled", "failed"].includes(this.status)) return;
+
+          // 结算前确保 actions.jsonl 完整对齐权威 WAL，杜绝副本写入缺失导致结算指标偏离
+          this._reconcileActionsJsonl();
+
+          // Build summary
+          const summary = SummaryBuilder.buildSummary(this, outcome);
+          const summaryStr = JSON.stringify(summary, null, 2);
+          this._writeSummaryAtomically(summaryStr);
+          const summaryDigest = crypto.createHash("sha256").update(summaryStr, "utf8").digest("hex");
+
+          const finalResponse = {
+            run_id: this.runId,
+            outcome,
+            ended: true,
+            summary_digest: summaryDigest,
+            summary_url: `/api/external-play/runs/${encodeURIComponent(this.runId)}/summary`
+          };
 
           const endedEventId = this.lastEventId + 1;
           const opId = `finalize-${outcome}-${this.finalizeSeq}`;
@@ -2591,6 +2867,7 @@ class RunInstance {
           };
 
           await this.appendJournalRecord(finalizeRecord);
+          this._releaseTerminalMemoryIfReady();
           try {
             this.service._clearActiveRun(this.runId);
           } catch (clearErr) {
@@ -2598,6 +2875,7 @@ class RunInstance {
           }
         });
       } catch (err) {
+        if (this._deleted) return;
         console.error("Finalize worker failed:", err);
         await this._recordFinalizeFailure(err);
       }
@@ -2609,47 +2887,50 @@ class RunInstance {
       return;
     }
     try {
-      let partialSummaryDigest = null;
-      let summaryAvailable = false;
-      if (this.startedAt) {
-        let partialSummary;
-        try {
-          partialSummary = SummaryBuilder.buildSummary(this, "failed");
-        } catch (_summaryError) {
-          partialSummary = {
-            summary_schema_version: 1,
-            run_id: this.runId,
-            outcome: "failed",
-            is_partial: true,
-            started_at: this.startedAt,
-            ended_at: this.finalizeStartedAt || new Date().toISOString(),
-            elapsed_seconds: Math.max(0, (Date.parse(this.finalizeStartedAt || new Date().toISOString()) - Date.parse(this.startedAt)) / 1000),
-            gems_collected: 0,
-            gems_total: 90,
-            rooms_visited: 1,
-            rooms_total: 256,
-            actions_total: 0,
-            declared_cli: this.harnessName || this.declaredCli || "unknown",
-            declared_model: this.modelName || null,
-            ...(this.manifest.group_id ? {
-              group_id: this.manifest.group_id,
-              entry_id: this.manifest.entry_id,
-              group_mode: this.manifest.group_mode
-            } : {}),
-            route: ["level_HxI"],
-            progress_curve: [{ action_seq: 0, gems: 0, rooms: 1 }]
-          };
-        }
-        const partialSummaryStr = JSON.stringify(partialSummary, null, 2);
-        partialSummaryDigest = crypto.createHash("sha256").update(partialSummaryStr, "utf8").digest("hex");
-        try {
-          this._writeSummaryAtomically(partialSummaryStr);
-          summaryAvailable = true;
-        } catch (_writeError) {}
-      }
-
       await this.sessionMutex.withLock(async () => {
+        if (this._deleted) return;
         if (["won", "action_limit", "timed_out", "cancelled", "failed"].includes(this.status)) return;
+
+        let partialSummaryDigest = null;
+        let summaryAvailable = false;
+        if (this.startedAt) {
+          let partialSummary;
+          try {
+            partialSummary = SummaryBuilder.buildSummary(this, "failed");
+          } catch (_summaryError) {
+            partialSummary = {
+              summary_schema_version: 1,
+              run_id: this.runId,
+              outcome: "failed",
+              is_partial: true,
+              started_at: this.startedAt,
+              ended_at: this.finalizeStartedAt || new Date().toISOString(),
+              elapsed_seconds: Math.max(0, (Date.parse(this.finalizeStartedAt || new Date().toISOString()) - Date.parse(this.startedAt)) / 1000),
+              gems_collected: 0,
+              gems_total: Math.max(90, Number(this.winThreshold) || 0),
+              rooms_visited: 1,
+              rooms_total: 256,
+              actions_total: 0,
+              novelty: 0,
+              declared_cli: this.harnessName || this.declaredCli || "unknown",
+              declared_model: this.modelName || null,
+              ...(this.manifest.group_id ? {
+                group_id: this.manifest.group_id,
+                entry_id: this.manifest.entry_id,
+                group_mode: this.manifest.group_mode
+              } : {}),
+              route: ["level_HxI"],
+              progress_curve: [{ action_seq: 0, gems: 0, rooms: 1 }]
+            };
+          }
+          const partialSummaryStr = JSON.stringify(partialSummary, null, 2);
+          partialSummaryDigest = crypto.createHash("sha256").update(partialSummaryStr, "utf8").digest("hex");
+          try {
+            this._writeSummaryAtomically(partialSummaryStr);
+            summaryAvailable = true;
+          } catch (_writeError) {}
+        }
+
         const failedAt = new Date().toISOString();
         const endedEventId = this.lastEventId + 1;
         const opId = `finalize-failed-${this.finalizeSeq}`;
@@ -2680,10 +2961,13 @@ class RunInstance {
           final_response: finalResponse
         };
         await this.appendJournalRecord(failedRecord);
+        this._releaseTerminalMemoryIfReady();
         this.service._clearActiveRun(this.runId);
       });
     } catch (fatalError) {
-      console.error("Failed to persist run_failed terminal record:", fatalError);
+      if (!this._deleted) {
+        console.error("Failed to persist run_failed terminal record:", fatalError);
+      }
     }
   }
 
@@ -2714,11 +2998,39 @@ class SummaryBuilder {
     }
 
     const session = run.gameSession;
-    const gemsCollected = !startedAt ? 0 : (session?.collectedGemIds ? session.collectedGemIds.size : 0);
-    const gemsTotal = 90;
-    const roomsVisited = !startedAt ? 0 : (session?.visitedLevels ? session.visitedLevels.size : 1);
-    const roomsTotal = 256;
+    const bundle = run.worldBundle ?? (typeof run._loadWorldBundle === "function" ? run._loadWorldBundle() : null);
+    const gemsCollected = !startedAt
+      ? 0
+      : (session?.collectedGemIds
+        ? session.collectedGemIds.size
+        : (Number.isFinite(run.collectedGemCount) ? run.collectedGemCount : 0));
+
+    let gemsTotal;
+    if (bundle && bundle.levelStates && typeof bundle.levelStates === "object") {
+      let worldGems = 0;
+      for (const levelState of Object.values(bundle.levelStates)) {
+        if (!Array.isArray(levelState?.actors)) continue;
+        for (const actor of levelState.actors) {
+          if (actor?.type === "gem") worldGems += 1;
+        }
+      }
+      gemsTotal = Math.max(worldGems, gemsCollected);
+    } else {
+      gemsTotal = Math.max(90, gemsCollected, Number(run.winThreshold) || 0);
+    }
+
+    const roomsVisited = !startedAt
+      ? 0
+      : (session?.visitedLevels
+        ? session.visitedLevels.size
+        : (run.visitedLevels ? run.visitedLevels.size : 1));
+    const roomsTotal = Array.isArray(bundle?.levels) && bundle.levels.length > 0
+      ? bundle.levels.length
+      : 256;
     const actionsTotal = run.lastActionSeq || 0;
+    const novelty = !startedAt
+      ? 0
+      : computeNoveltyFromActionRecords(run.actionRecords, run.runDir);
 
     // Progress Curve calculation
     const progressCurve = [];
@@ -2731,7 +3043,11 @@ class SummaryBuilder {
       }
     }
 
-    const route = !startedAt ? [] : (session?.visitedLevels ? Array.from(session.visitedLevels) : ["level_HxI"]);
+    const route = !startedAt
+      ? []
+      : (session?.visitedLevels
+        ? Array.from(session.visitedLevels)
+        : (run.visitedLevels ? Array.from(run.visitedLevels) : ["level_HxI"]));
 
     const summary = {
       summary_schema_version: 1,
@@ -2746,6 +3062,7 @@ class SummaryBuilder {
       rooms_visited: roomsVisited,
       rooms_total: roomsTotal,
       actions_total: actionsTotal,
+      novelty,
       declared_cli: run.harnessName || run.declaredCli || run.currentLease?.declaredCli || run.currentLease?.controllerId || "unknown",
       declared_model: run.modelName || null,
       ...(run.manifest.group_id ? {
@@ -2988,10 +3305,10 @@ function extractViewerState(session, actionSeq, worldBundleDigest) {
   };
 }
 
-function buildViewerTransition(beforeState, afterState, tool, bridgeResult) {
+function buildViewerTransition(beforeState, afterState, tool, bridgeResult, options = {}) {
   const durationMs = 250;
-  const beforeHash = computeViewerStateHash(beforeState);
-  const afterHash = computeViewerStateHash(afterState);
+  const beforeHash = options?.beforeHash || computeViewerStateHash(beforeState);
+  const afterHash = options?.afterHash || computeViewerStateHash(afterState);
   const transSource = bridgeResult?._transition_source || {};
 
   // 1. Compute actor deltas (including player)

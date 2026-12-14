@@ -168,8 +168,11 @@
     if (window.MazeBenchI18n && typeof window.MazeBenchI18n.getLanguage === "function") {
       return window.MazeBenchI18n.getLanguage() === "zh";
     }
+    if (window.i18n && typeof window.i18n.isZh === "function") {
+      return Boolean(window.i18n.isZh());
+    }
     try {
-      return localStorage.getItem("mazebench_lang") === "zh";
+      return localStorage.getItem("mazebench_locale") === "zh" || localStorage.getItem("mazebench_lang") === "zh";
     } catch (_e) {
       return false;
     }
@@ -292,12 +295,26 @@
     return btn;
   }
 
+  const ROOM_COORD_PATTERN = /^level_([A-Z])x([A-Z])$/i;
+  const HEATMAP_MAX_PLAYBACK_FRAMES = 300;
+  // 预计算访问频次对应的填充色查找表（count >= 6 饱和）
+  const HEATMAP_FILL_LUT = Array.from({ length: 7 }, (_, count) => {
+    const t = Math.min(1, Math.max(0, count - 1) / 5);
+    const hue = 195 - t * 18;
+    const lightness = 38.66 + t * 37.34;
+    return `hsl(${hue.toFixed(2)} 88% ${lightness.toFixed(2)}%)`;
+  });
+
   let currentPlayback = {
     timer: null,
     isPlaying: false,
     trajectory: [],
     currentStep: 0,
-    runId: null
+    runId: null,
+    bounds: null,
+    stepStride: 1,
+    renderedStep: 0,
+    cellVisits: null
   };
 
   function stopPlayback() {
@@ -540,24 +557,55 @@
     if (elements.diagNoveltyBadge) elements.diagNoveltyBadge.textContent = `${lastNovelty}%`;
   }
 
+  // 一次性预解析轨迹点的房间坐标与单元格键，避免播放期间每帧重复正则匹配
+  function parseTrajectory(rawTrajectory) {
+    if (!Array.isArray(rawTrajectory) || rawTrajectory.length === 0) return [];
+    const parsed = new Array(rawTrajectory.length);
+    for (let i = 0; i < rawTrajectory.length; i++) {
+      const point = rawTrajectory[i] || {};
+      const match = ROOM_COORD_PATTERN.exec(String(point.room || ""));
+      let col = 7;
+      let row = 8;
+      if (match) {
+        col = match[1].toUpperCase().charCodeAt(0) - 65;
+        row = match[2].toUpperCase().charCodeAt(0) - 65;
+      }
+      const cellX = Math.max(0, Math.min(15, Number(point.x) || 0));
+      const cellY = Math.max(0, Math.min(15, Number(point.y) || 0));
+      const worldCellX = col * 16 + cellX;
+      const worldCellY = row * 16 + cellY;
+      parsed[i] = {
+        col,
+        row,
+        cellX,
+        cellY,
+        worldCellKey: `${worldCellX},${worldCellY}`,
+        seq: point.seq
+      };
+    }
+    return parsed;
+  }
+
   function calculateHeatmapBounds(trajectory) {
     if (!trajectory || !trajectory.length) return null;
 
     let minCol = 16, maxCol = -1;
     let minRow = 16, maxRow = -1;
 
-    trajectory.forEach((point) => {
-      const match = String(point.room || "").match(/^level_([A-Z])x([A-Z])$/i);
-      let colIdx = 7, rowIdx = 8;
-      if (match) {
-        colIdx = match[1].toUpperCase().charCodeAt(0) - 65;
-        rowIdx = match[2].toUpperCase().charCodeAt(0) - 65;
+    for (let i = 0; i < trajectory.length; i++) {
+      const point = trajectory[i];
+      let colIdx = point.col;
+      let rowIdx = point.row;
+      if (typeof colIdx !== "number" || typeof rowIdx !== "number") {
+        const match = ROOM_COORD_PATTERN.exec(String(point.room || ""));
+        colIdx = match ? match[1].toUpperCase().charCodeAt(0) - 65 : 7;
+        rowIdx = match ? match[2].toUpperCase().charCodeAt(0) - 65 : 8;
       }
-      minCol = Math.min(minCol, colIdx);
-      maxCol = Math.max(maxCol, colIdx);
-      minRow = Math.min(minRow, rowIdx);
-      maxRow = Math.max(maxRow, rowIdx);
-    });
+      if (colIdx < minCol) minCol = colIdx;
+      if (colIdx > maxCol) maxCol = colIdx;
+      if (rowIdx < minRow) minRow = rowIdx;
+      if (rowIdx > maxRow) maxRow = rowIdx;
+    }
 
     if (maxCol < 0) {
       minCol = 7; maxCol = 7;
@@ -604,68 +652,59 @@
     };
   }
 
-  function generateHeatmapSvg(trajectory, currentStep, bounds) {
+  function accumulateHeatmapVisits(cellVisits, trajectory, startIndex, endIndex, bounds) {
+    for (let i = startIndex; i < endIndex; i++) {
+      const point = trajectory[i];
+      const existing = cellVisits.get(point.worldCellKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        cellVisits.set(point.worldCellKey, {
+          count: 1,
+          px: (point.col - bounds.viewMinCol) * bounds.ROOM_PX + point.cellX * bounds.CELL_PX,
+          py: (point.row - bounds.viewMinRow) * bounds.ROOM_PX + point.cellY * bounds.CELL_PX
+        });
+      }
+    }
+  }
+
+  function generateHeatmapSvg(trajectory, currentStep, bounds, cachedVisits = null) {
     if (!trajectory || !trajectory.length || !bounds) {
       return `<div class="diag-heatmap-placeholder">No trajectory points available for this run.</div>`;
     }
 
-    const activeTrajectory = trajectory.slice(0, currentStep);
-    if (!activeTrajectory.length) {
+    const stepCount = Math.max(0, Math.min(trajectory.length, currentStep));
+    if (stepCount === 0) {
       return `<svg viewBox="0 0 ${bounds.svgWidth} ${bounds.svgHeight}" width="${bounds.svgWidth}" height="${bounds.svgHeight}" class="heatmap-svg" role="img" aria-label="Player visit heatmap">
         ${bounds.gridLines}
       </svg>`;
     }
 
-    const cellVisits = new Map();
-
-    activeTrajectory.forEach((point) => {
-      const match = String(point.room || "").match(/^level_([A-Z])x([A-Z])$/i);
-      let colIdx = 7, rowIdx = 8;
-      if (match) {
-        colIdx = match[1].toUpperCase().charCodeAt(0) - 65;
-        rowIdx = match[2].toUpperCase().charCodeAt(0) - 65;
-      }
-
-      const cellX = Math.max(0, Math.min(15, point.x || 0));
-      const cellY = Math.max(0, Math.min(15, point.y || 0));
-      const worldCellX = colIdx * 16 + cellX;
-      const worldCellY = rowIdx * 16 + cellY;
-      const key = `${worldCellX},${worldCellY}`;
-
-      const existing = cellVisits.get(key) || { count: 0, col: colIdx, row: rowIdx, cx: cellX, cy: cellY };
-      existing.count += 1;
-      existing.lastSeq = point.seq;
-      cellVisits.set(key, existing);
-    });
+    let cellVisits = cachedVisits;
+    if (!cellVisits) {
+      cellVisits = new Map();
+      accumulateHeatmapVisits(cellVisits, trajectory, 0, stepCount, bounds);
+    }
 
     const rects = [];
-    cellVisits.forEach(({ count, col, row, cx, cy }) => {
-      const px = (col - bounds.viewMinCol) * bounds.ROOM_PX + cx * bounds.CELL_PX;
-      const py = (row - bounds.viewMinRow) * bounds.ROOM_PX + cy * bounds.CELL_PX;
-      const t = Math.min(1, (count - 1) / 5);
-      const hue = 195 - t * 18;
-      const lightness = 38.66 + t * 37.34;
-      const fill = `hsl(${hue.toFixed(2)} 88% ${lightness.toFixed(2)}%)`;
-
+    cellVisits.forEach(({ count, px, py }) => {
+      const fill = HEATMAP_FILL_LUT[count >= 6 ? 6 : count];
       rects.push(`<rect x="${px}" y="${py}" width="${bounds.CELL_PX}" height="${bounds.CELL_PX}" fill="${fill}" class="heatmap-cell"></rect>`);
     });
 
     // 玩家最新位置：双层结构，外层呼吸光环 + 内层小白点，彻底避免 transform: scale 导致的斜向晃动 Bug
-    const lastPoint = activeTrajectory[activeTrajectory.length - 1];
+    const lastPoint = trajectory[stepCount - 1];
     let markerHtml = "";
     if (lastPoint) {
-      const m = String(lastPoint.room || "").match(/^level_([A-Z])x([A-Z])$/i);
-      const cIdx = m ? m[1].toUpperCase().charCodeAt(0) - 65 : 7;
-      const rIdx = m ? m[2].toUpperCase().charCodeAt(0) - 65 : 8;
-      const mx = (cIdx - bounds.viewMinCol) * bounds.ROOM_PX + Math.max(0, Math.min(15, lastPoint.x || 0)) * bounds.CELL_PX + 2.5;
-      const my = (rIdx - bounds.viewMinRow) * bounds.ROOM_PX + Math.max(0, Math.min(15, lastPoint.y || 0)) * bounds.CELL_PX + 2.5;
+      const mx = (lastPoint.col - bounds.viewMinCol) * bounds.ROOM_PX + lastPoint.cellX * bounds.CELL_PX + 2.5;
+      const my = (lastPoint.row - bounds.viewMinRow) * bounds.ROOM_PX + lastPoint.cellY * bounds.CELL_PX + 2.5;
       markerHtml = `
         <circle cx="${mx}" cy="${my}" r="6" class="heatmap-player-halo"></circle>
         <circle cx="${mx}" cy="${my}" r="3" class="heatmap-player-dot"></circle>
       `;
     }
 
-    return `<svg viewBox="0 0 ${bounds.svgWidth} ${bounds.svgHeight}" width="${bounds.svgWidth}" height="${bounds.svgHeight}" class="heatmap-svg" role="img" aria-label="Player visit heatmap with ${cellVisits.size} visited cells through action ${activeTrajectory.length}">
+    return `<svg viewBox="0 0 ${bounds.svgWidth} ${bounds.svgHeight}" width="${bounds.svgWidth}" height="${bounds.svgHeight}" class="heatmap-svg" role="img" aria-label="Player visit heatmap with ${cellVisits.size} visited cells through action ${stepCount}">
       ${rects.join("")}
       ${markerHtml}
       ${bounds.gridLines}
@@ -674,23 +713,47 @@
 
   function updateHeatmapDisplay() {
     if (!elements.diagHeatmapContainer || !currentPlayback.bounds) return;
-    const svgHtml = generateHeatmapSvg(currentPlayback.trajectory, currentPlayback.currentStep, currentPlayback.bounds);
+    const targetStep = Math.max(0, Math.min(currentPlayback.trajectory.length, currentPlayback.currentStep));
+    if (!currentPlayback.cellVisits || targetStep < currentPlayback.renderedStep) {
+      currentPlayback.cellVisits = new Map();
+      currentPlayback.renderedStep = 0;
+    }
+    if (targetStep > currentPlayback.renderedStep) {
+      accumulateHeatmapVisits(
+        currentPlayback.cellVisits,
+        currentPlayback.trajectory,
+        currentPlayback.renderedStep,
+        targetStep,
+        currentPlayback.bounds
+      );
+      currentPlayback.renderedStep = targetStep;
+    }
+    const svgHtml = generateHeatmapSvg(
+      currentPlayback.trajectory,
+      targetStep,
+      currentPlayback.bounds,
+      currentPlayback.cellVisits
+    );
     elements.diagHeatmapContainer.innerHTML = svgHtml;
     if (elements.diagStepCounter) {
-      const isZh = window.i18n?.isZh();
-      elements.diagStepCounter.textContent = isZh
-        ? `第 ${currentPlayback.currentStep} / ${currentPlayback.trajectory.length} 步`
-        : `Step ${currentPlayback.currentStep} / ${currentPlayback.trajectory.length}`;
+      const zh = isZh();
+      elements.diagStepCounter.textContent = zh
+        ? `第 ${targetStep} / ${currentPlayback.trajectory.length} 步`
+        : `Step ${targetStep} / ${currentPlayback.trajectory.length}`;
     }
     if (elements.diagScrubber) {
-      elements.diagScrubber.value = currentPlayback.currentStep;
+      elements.diagScrubber.value = targetStep;
     }
   }
 
   function setupHeatmapPlayback(diag) {
-    currentPlayback.trajectory = diag.trajectory || [];
+    currentPlayback.trajectory = parseTrajectory(diag.trajectory);
     currentPlayback.bounds = calculateHeatmapBounds(currentPlayback.trajectory);
     currentPlayback.currentStep = currentPlayback.trajectory.length;
+    currentPlayback.renderedStep = 0;
+    currentPlayback.cellVisits = new Map();
+    // 长轨迹按帧预算自适应步进，避免上万步逐帧卡顿
+    currentPlayback.stepStride = Math.max(1, Math.ceil(currentPlayback.trajectory.length / HEATMAP_MAX_PLAYBACK_FRAMES));
 
     if (elements.diagScrubber) {
       elements.diagScrubber.min = 0;
@@ -714,9 +777,13 @@
           currentPlayback.isPlaying = true;
           elements.diagPlayBtn.textContent = "⏸";
           currentPlayback.timer = setInterval(() => {
-            if (currentPlayback.currentStep < currentPlayback.trajectory.length) {
-              currentPlayback.currentStep += 1;
+            const total = currentPlayback.trajectory.length;
+            if (currentPlayback.currentStep < total) {
+              currentPlayback.currentStep = Math.min(total, currentPlayback.currentStep + currentPlayback.stepStride);
               updateHeatmapDisplay();
+              if (currentPlayback.currentStep >= total) {
+                stopPlayback();
+              }
             } else {
               stopPlayback();
             }
@@ -784,7 +851,7 @@
     }
     if (elements.diagStatus) {
       const rawStatus = (entry.status || (entry.complete ? "FINISHED" : "ACTIVE")).toUpperCase();
-      if (window.i18n?.isZh()) {
+      if (isZh()) {
         const statusMap = {
           STOPPED: "已终止 (STOPPED)",
           FINISHED: "已完成 (FINISHED)",
@@ -830,7 +897,7 @@
         }
         if (elements.diagUniqueCells) {
           const count = diag.unique_cells || diag.trajectory?.length || 0;
-          elements.diagUniqueCells.textContent = window.i18n?.isZh()
+          elements.diagUniqueCells.textContent = isZh()
             ? `${count} 个独立单元格`
             : `${count} unique cells`;
         }
@@ -861,10 +928,6 @@
   function onLanguageSwitch() {
     if (window.i18n?.applyI18n) window.i18n.applyI18n();
     renderView();
-    if (state.selectedId) {
-      const entry = state.runs.find((r) => r.id === state.selectedId);
-      if (entry) renderDetail(entry);
-    }
   }
 
   document.addEventListener("languagechange", onLanguageSwitch);

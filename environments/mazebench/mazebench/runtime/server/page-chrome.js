@@ -52,9 +52,6 @@ function pageHead({ title, description = "", extraHeadHtml = "" } = {}) {
     <meta name="description" content="${safeDescription}">
     <meta name="theme-color" content="#070811">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/site.css">
     <script src="/i18n.js"></script>
     ${extraHeadHtml}`;

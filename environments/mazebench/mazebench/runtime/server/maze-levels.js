@@ -1,9 +1,45 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const tokenPatterns = require("../public/maze-token-patterns");
 
 const MAZE_LEVEL_FILE_GUID_LENGTH = 10;
 const MAZE_LEVEL_FILE_GUID_PATTERN = new RegExp(`^[a-z0-9]{${MAZE_LEVEL_FILE_GUID_LENGTH}}\\.txt$`);
+const LEVEL_STATE_CACHE_LIMIT = 1024;
+const OBJECT_DEFINITIONS_CACHE_LIMIT = 64;
+
+function deepFreeze(value) {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) {
+    return value;
+  }
+
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      deepFreeze(value[index]);
+    }
+  } else {
+    Object.values(value).forEach((nested) => {
+      deepFreeze(nested);
+    });
+  }
+
+  return value;
+}
+
+function setBoundedCacheEntry(cache, key, value, limit) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= limit) {
+    const oldestKey = cache.keys().next().value;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
+function normalizeCacheKeyField(value) {
+  return value === undefined ? "__undefined__" : value;
+}
 
 function createMazeLevelService({
   buildGameAssetUrl,
@@ -23,6 +59,8 @@ function createMazeLevelService({
     toolboxCatalog.tools && typeof toolboxCatalog.tools === "object"
       ? toolboxCatalog.tools
       : {};
+  const levelStateCache = new Map();
+  const objectDefinitionsCache = new Map();
 
   function isMazeFamilyGame(game) {
     return Boolean(game?.worldMap) || worldMaps.isMazeFamilyGameId(game?.id);
@@ -195,7 +233,29 @@ function createMazeLevelService({
       .filter((entry) => typeof entry.token === "string" && entry.token.length > 0);
   }
 
-  function getObjectDefinitions(game) {
+  function buildAssetDirsSignature(game) {
+    const gameDir = path.join(gamesDir, String(game?.id || ""));
+    const assetDirs = new Set([gameDir]);
+
+    Object.values(game?.parser?.objects || {}).forEach((config) => {
+      if (typeof config?.image === "string" && config.image.trim()) {
+        assetDirs.add(path.dirname(path.join(gameDir, config.image)));
+      }
+      if (typeof config?.model === "string" && config.model.trim()) {
+        assetDirs.add(path.dirname(path.join(gameDir, config.model)));
+      }
+    });
+
+    const parts = [];
+    Array.from(assetDirs)
+      .sort()
+      .forEach((dirPath) => {
+        appendPathStatSignature(parts, dirPath);
+      });
+    return parts.join("|");
+  }
+
+  function buildObjectDefinitions(game) {
     const definitions = Object.entries(game.parser?.objects || {}).map(([name, config]) => {
       const relativeImagePath = typeof config?.image === "string" ? config.image : null;
       const assetPath = relativeImagePath ? resolveGameAssetPath(game.id, relativeImagePath) : null;
@@ -213,8 +273,6 @@ function createMazeLevelService({
         type: typeof config?.type === "string" ? config.type : name
       };
     });
-
-    const tokenPatterns = require("../public/maze-token-patterns");
 
     function resolveDefinitionForToken(byName, byToken, token) {
       const existing = byToken.get(token);
@@ -260,7 +318,7 @@ function createMazeLevelService({
       return synthesized;
     }
 
-    return {
+    const resolved = {
       resolveToken(token) {
         return resolveDefinitionForToken(this.byName, this.byToken, token);
       },
@@ -283,6 +341,48 @@ function createMazeLevelService({
           )
       )
     };
+
+    const resolvedAssets = definitions.map((definition) => [
+      definition.name,
+      definition.imageUrl,
+      definition.modelUrl
+    ]);
+
+    return {
+      definitions: resolved,
+      resolvedAssets
+    };
+  }
+
+  function getObjectDefinitionsEntry(game) {
+    const parserSignature = JSON.stringify(game?.parser || null);
+    const assetDirsSignature = buildAssetDirsSignature(game);
+    const cacheKey = `${String(game?.id || "")}|${parserSignature}|${assetDirsSignature}`;
+    const cached = objectDefinitionsCache.get(cacheKey);
+
+    if (cached) {
+      setBoundedCacheEntry(objectDefinitionsCache, cacheKey, cached, OBJECT_DEFINITIONS_CACHE_LIMIT);
+      return cached;
+    }
+
+    const { definitions, resolvedAssets } = buildObjectDefinitions(game);
+    // 将解析规则与实际解析出的资源 URL 一起纳入签名
+    const definitionsSignature = crypto
+      .createHash("sha256")
+      .update(parserSignature)
+      .update("\0")
+      .update(JSON.stringify(resolvedAssets))
+      .digest("hex");
+    const entry = {
+      definitions,
+      definitionsSignature
+    };
+    setBoundedCacheEntry(objectDefinitionsCache, cacheKey, entry, OBJECT_DEFINITIONS_CACHE_LIMIT);
+    return entry;
+  }
+
+  function getObjectDefinitions(game) {
+    return getObjectDefinitionsEntry(game).definitions;
   }
 
   function buildTerrainCell(type, definition = null, options = {}) {
@@ -552,17 +652,53 @@ function createMazeLevelService({
     return buildCellStack(cellDefinitions, floorDefinition, exitDefinition).terrain;
   }
 
+  function buildLevelConfigSignature(family, config) {
+    if (!family) {
+      return "non-family";
+    }
+
+    return JSON.stringify({
+      gridWidth: config?.gridWidth ?? null,
+      gridHeight: config?.gridHeight ?? null,
+      cameraView: config?.cameraView
+        ? {
+            width: config.cameraView.width,
+            height: config.cameraView.height
+          }
+        : null,
+      worldColumns: config?.worldColumns ?? null,
+      worldRows: config?.worldRows ?? null
+    });
+  }
+
   function getLevelState(game, level) {
     const levelPath = path.join(gamesDir, game.id, "levels", level.fileName);
     const rawLevel = loadText(levelPath, "");
+    const family = isMazeFamilyGame(game);
+    const config = family ? worldConfigFor(game) : null;
+    const { definitions, definitionsSignature } = getObjectDefinitionsEntry(game);
+    const configSignature = buildLevelConfigSignature(family, config);
+    // 缓存键纳入完整关卡文本与解析/配置签名，避免 mtimeMs 撞键、房间交换串号或测试桩失效
+    const cacheKey = JSON.stringify([
+      normalizeCacheKeyField(game.id),
+      normalizeCacheKeyField(level.id),
+      normalizeCacheKeyField(level.label),
+      normalizeCacheKeyField(level.fileName),
+      rawLevel,
+      definitionsSignature,
+      configSignature
+    ]);
+    const cachedState = levelStateCache.get(cacheKey);
+    if (cachedState) {
+      setBoundedCacheEntry(levelStateCache, cacheKey, cachedState, LEVEL_STATE_CACHE_LIMIT);
+      return structuredClone(cachedState);
+    }
+
     const rawRows = parseLevelRows(rawLevel).map((row) => parseLevelCells(game.parser, row));
-    const definitions = getObjectDefinitions(game);
     const floorDefinition = definitions.byName.get("floor") || null;
     const exitDefinition = definitions.byName.get("exit") || null;
     const terrain = [];
     const actors = [];
-    const family = isMazeFamilyGame(game);
-    const config = family ? worldConfigFor(game) : null;
     const rawWidth = rawRows.reduce((maxColumns, row) => Math.max(maxColumns, row.length), 0);
     // Maze-family boards use the level's own dimensions (master levels are all
     // exactly grid-sized; draft levels may be smaller). Empty or missing files
@@ -626,7 +762,7 @@ function createMazeLevelService({
       terrain.push(terrainRow);
     });
 
-    return {
+    const parsedState = {
       gameId: game.id,
       levelId: level.id,
       levelLabel: level.label,
@@ -644,6 +780,9 @@ function createMazeLevelService({
       worldColumns: family ? config.worldColumns : null,
       worldRows: family ? config.worldRows : null
     };
+
+    setBoundedCacheEntry(levelStateCache, cacheKey, deepFreeze(parsedState), LEVEL_STATE_CACHE_LIMIT);
+    return structuredClone(parsedState);
   }
 
   function getLevelFilePath(game, level) {

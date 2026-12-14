@@ -196,7 +196,7 @@ var require_formats = __commonJS({
   }
 });
 
-// scripts/.temp-validator-entry.js
+// scripts/.temp-validator-node-entry.js
 var module = typeof module !== "undefined" ? module : { exports: {} };
 var exports = module.exports;
 exports.validateJournalRecord = validate21;
@@ -21809,13 +21809,6 @@ function canonicalizeJson(obj) {
   return "{" + pairs.join(",") + "}";
 }
 function computeViewerStateHash(viewerState) {
-  const _nodeCrypto = typeof require === "function" ? (function() {
-    try {
-      return require("crypto");
-    } catch (_e) {
-      return null;
-    }
-  })() : null;
   function quantize(val) {
     if (typeof val === "number") {
       if (!Number.isFinite(val)) throw new TypeError("Non-finite float in viewer_state");
@@ -21861,6 +21854,13 @@ function computeViewerStateHash(viewerState) {
     world_bundle_digest: viewerState.world_bundle_digest
   };
   const canonicalJson = canonicalizeJson(cleanState);
+  const _nodeCrypto = typeof require === "function" ? (function() {
+    try {
+      return require("crypto");
+    } catch (_e) {
+      return null;
+    }
+  })() : null;
   if (_nodeCrypto) {
     return _nodeCrypto.createHash("sha256").update(canonicalJson, "utf8").digest("hex");
   }

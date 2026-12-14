@@ -1,7 +1,34 @@
 const fs = require("fs");
 const path = require("path");
+const {
+  NOVELTY_WINDOW_SIZE,
+  forEachJsonLineSync,
+  resolvePostViewerState
+} = require("./jsonl-utils");
 
+const MAX_NOVELTY_CACHE_SIZE = 500;
 const noveltyCache = new Map();
+
+function invalidateNoveltyCache(runDir) {
+  if (!runDir || typeof runDir !== "string") return;
+  const resolvedDir = path.resolve(runDir);
+  const prefix = resolvedDir.endsWith(path.sep) ? resolvedDir : `${resolvedDir}${path.sep}`;
+  for (const key of noveltyCache.keys()) {
+    if (key === resolvedDir || key.startsWith(prefix)) {
+      noveltyCache.delete(key);
+    }
+  }
+}
+
+function setNoveltyCacheEntry(cacheKey, entry) {
+  if (noveltyCache.has(cacheKey)) {
+    noveltyCache.delete(cacheKey);
+  } else if (noveltyCache.size >= MAX_NOVELTY_CACHE_SIZE) {
+    const oldestKey = noveltyCache.keys().next().value;
+    if (oldestKey !== undefined) noveltyCache.delete(oldestKey);
+  }
+  noveltyCache.set(cacheKey, entry);
+}
 
 function getRunFinalNovelty(runDir, summary = null) {
   if (summary && summary.novelty != null && Number.isFinite(Number(summary.novelty))) {
@@ -16,26 +43,32 @@ function getRunFinalNovelty(runDir, summary = null) {
   if (!targetPath) return 0;
 
   try {
+    const cacheKey = path.resolve(targetPath);
     const stat = fs.statSync(targetPath);
-    const cached = noveltyCache.get(targetPath);
-    if (cached && cached.mtime === stat.mtimeMs) return cached.novelty;
+    const cached = noveltyCache.get(cacheKey);
+    if (cached && cached.mtime === stat.mtimeMs && cached.size === stat.size) {
+      return cached.novelty;
+    }
 
     const noveltyWindow = [];
     const seen = new Set();
+    const blobCache = new Map();
+    let windowSum = 0;
     let lastNovelty = 0;
-    for (const line of fs.readFileSync(targetPath, "utf8").split("\n")) {
-      if (!line.trim()) continue;
+
+    forEachJsonLineSync(targetPath, (line) => {
       try {
         const entry = JSON.parse(line);
         let room = null;
         let player = null;
         if (entry.type === "action_committed") {
-          const viewer = entry.action_record?.post_viewer_state;
+          const viewer = resolvePostViewerState(runDir, entry.action_record, blobCache);
           room = viewer?.current_room || entry.action_record?.sanitized_status?.current_room || "level_HxI";
           player = viewer?.player;
-        } else if (entry.post_viewer_state) {
-          room = entry.post_viewer_state.current_room || "level_HxI";
-          player = entry.post_viewer_state.player;
+        } else if (entry.post_viewer_state || entry.post_viewer_state_digest) {
+          const viewer = resolvePostViewerState(runDir, entry, blobCache);
+          room = viewer?.current_room || entry.sanitized_status?.current_room || "level_HxI";
+          player = viewer?.player;
         } else if (entry.player && entry.room) {
           room = entry.room;
           player = entry.player;
@@ -43,15 +76,19 @@ function getRunFinalNovelty(runDir, summary = null) {
 
         if (player && typeof player.x === "number" && typeof player.y === "number") {
           const cellKey = `${room || "level_HxI"}:${player.x}:${player.y}`;
-          noveltyWindow.push(seen.has(cellKey) ? 0 : 1);
+          const isNovel = seen.has(cellKey) ? 0 : 1;
           seen.add(cellKey);
-          if (noveltyWindow.length > 50) noveltyWindow.shift();
-          lastNovelty = Math.round((noveltyWindow.reduce((sum, value) => sum + value, 0) / noveltyWindow.length) * 100);
+          noveltyWindow.push(isNovel);
+          windowSum += isNovel;
+          if (noveltyWindow.length > NOVELTY_WINDOW_SIZE) {
+            windowSum -= noveltyWindow.shift();
+          }
+          lastNovelty = Math.round((windowSum / noveltyWindow.length) * 100);
         }
       } catch (_error) {}
-    }
+    });
 
-    noveltyCache.set(targetPath, { mtime: stat.mtimeMs, novelty: lastNovelty });
+    setNoveltyCacheEntry(cacheKey, { mtime: stat.mtimeMs, size: stat.size, novelty: lastNovelty });
     return lastNovelty;
   } catch (_error) {
     return 0;
@@ -135,5 +172,6 @@ module.exports = {
   buildLeaderboardRankings,
   compareCompetitionEntries,
   getRunFinalNovelty,
+  invalidateNoveltyCache,
   rankCompetitionEntries
 };

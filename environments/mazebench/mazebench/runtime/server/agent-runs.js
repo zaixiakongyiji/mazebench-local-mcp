@@ -38,7 +38,8 @@ const {
   toolActivityPrefix
 } = require("./run-branch");
 const { killPlaywrightBrowserProcess } = require("../scripts/playwright-process");
-const { buildLeaderboardRankings, getRunFinalNovelty } = require("./run-rankings");
+const { buildLeaderboardRankings, getRunFinalNovelty, invalidateNoveltyCache } = require("./run-rankings");
+const { forEachJsonLineSync, resolvePostViewerState } = require("./jsonl-utils");
 const {
   autoQuitLaunchParams,
   evaluateAutoQuit,
@@ -247,6 +248,26 @@ const MAX_PROGRESS_LOG_BYTES = 256 * 1024;
 const TOOL_WORKSPACE_MAX_ENTRIES = 2000;
 const TOOL_WORKSPACE_READ_BYTES = 512 * 1024;
 const RUN_ID_PATTERN = /^[a-z0-9][a-z0-9-]{4,80}$/i;
+const EXTERNAL_RUN_ID_PATTERN = /^ext-[a-z0-9][a-z0-9_-]{0,123}$/i;
+
+function isExternalPrefix(runId) {
+  return typeof runId === "string" && runId.toLowerCase().startsWith("ext-");
+}
+
+function isExternalRunId(runId) {
+  return typeof runId === "string" && EXTERNAL_RUN_ID_PATTERN.test(runId);
+}
+
+function resolvePathWithin(baseDir, childName) {
+  if (!baseDir || typeof childName !== "string" || !childName) return null;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, childName);
+  const basePrefix = resolvedBase.endsWith(path.sep) ? resolvedBase : `${resolvedBase}${path.sep}`;
+  if (resolvedTarget === resolvedBase || !resolvedTarget.startsWith(basePrefix)) {
+    return null;
+  }
+  return resolvedTarget;
+}
 const SERVABLE_RUN_FILES = new Set([
   "run.json",
   "launcher.log",
@@ -498,6 +519,14 @@ function createAgentRunService({
   let stableCodexCatalog;
   let startingClaudeQueue = false;
 
+  function probeBinaryExists(bin) {
+    const env = enrichedPathEnv();
+    if (process.platform === "win32") {
+      return spawnSync("where.exe", [bin], { encoding: "utf8", env }).status === 0;
+    }
+    return spawnSync("sh", ["-c", `command -v ${JSON.stringify(bin)}`], { encoding: "utf8", env }).status === 0;
+  }
+
   // Container mode needs Docker installed AND its daemon running. Prefer the
   // shared (cached) environment probe; fall back to a direct check otherwise.
   function dockerAvailable() {
@@ -505,7 +534,7 @@ function createAgentRunService({
       return Boolean(agentEnvironment().docker);
     }
 
-    if (spawnSync("sh", ["-c", "command -v docker"], { encoding: "utf8", env: enrichedPathEnv() }).status !== 0) {
+    if (!probeBinaryExists("docker")) {
       return false;
     }
 
@@ -523,7 +552,7 @@ function createAgentRunService({
       return Boolean(agentEnvironment().docker_installed);
     }
 
-    return spawnSync("sh", ["-c", "command -v docker"], { encoding: "utf8", env: enrichedPathEnv() }).status === 0;
+    return probeBinaryExists("docker");
   }
 
   function localAgentImageAvailable() {
@@ -618,11 +647,31 @@ function createAgentRunService({
   }
 
   function runDirFor(runId) {
-    if (!RUN_ID_PATTERN.test(String(runId || ""))) {
+    if (typeof runId !== "string" || !RUN_ID_PATTERN.test(runId)) {
       throw new Error(`Invalid run id "${runId}".`);
     }
 
-    return path.join(runsDir, runId);
+    const resolved = resolvePathWithin(runsDir, runId);
+    if (!resolved) {
+      throw new Error(`Invalid run id "${runId}".`);
+    }
+    return resolved;
+  }
+
+  function resolveExternalRunDirs(runId, { requireValid = false } = {}) {
+    if (!isExternalRunId(runId)) {
+      if (requireValid) throw new Error(`Invalid run id "${runId}".`);
+      return null;
+    }
+    const extDir = resolveExternalRunsDir(runsDir);
+    const legacyBase = path.join(runsDir, "external");
+    const primaryDir = resolvePathWithin(extDir, runId);
+    const legacyDir = resolvePathWithin(legacyBase, runId);
+    if (!primaryDir || !legacyDir) {
+      if (requireValid) throw new Error(`Invalid run id "${runId}".`);
+      return null;
+    }
+    return { primaryDir, legacyDir };
   }
 
   function acquireRunRelaunchLock(runId) {
@@ -682,11 +731,9 @@ function createAgentRunService({
   }
 
   function runFavoritePath(runId) {
-    if (String(runId || "").toLowerCase().startsWith("ext-")) {
-      const extDir = resolveExternalRunsDir(runsDir);
-      const targetDir = fs.existsSync(path.join(extDir, runId))
-        ? path.join(extDir, runId)
-        : path.join(runsDir, "external", runId);
+    if (isExternalPrefix(runId)) {
+      const dirs = resolveExternalRunDirs(runId, { requireValid: true });
+      const targetDir = fs.existsSync(dirs.primaryDir) ? dirs.primaryDir : dirs.legacyDir;
       return path.join(targetDir, RUN_FAVORITE_FILE);
     }
     return path.join(runDirFor(runId), RUN_FAVORITE_FILE);
@@ -2331,14 +2378,18 @@ function createAgentRunService({
   }
 
   function summarizeExternalRun(entryName, itemDir = null) {
-    if (!entryName || typeof entryName !== "string") return null;
-    const extDir = resolveExternalRunsDir(runsDir);
-    const candidateDirs = itemDir
-      ? [itemDir]
-      : [
-          path.join(extDir, entryName),
-          path.join(runsDir, "external", entryName)
-        ];
+    const dirs = resolveExternalRunDirs(entryName);
+    if (!dirs) return null;
+    let candidateDirs;
+    if (itemDir) {
+      const resolvedItem = path.resolve(itemDir);
+      if (resolvedItem !== dirs.primaryDir && resolvedItem !== dirs.legacyDir) {
+        return null;
+      }
+      candidateDirs = [resolvedItem];
+    } else {
+      candidateDirs = [dirs.primaryDir, dirs.legacyDir];
+    }
     const runDir = candidateDirs.find((dir) => fs.existsSync(dir));
     if (!runDir) return null;
 
@@ -2356,32 +2407,38 @@ function createAgentRunService({
     try {
       if (fs.existsSync(summaryPath)) summary = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
     } catch (_e) {}
-    try {
-      const journalPath = path.join(runDir, "journal.jsonl");
-      if (fs.existsSync(journalPath)) {
-        const lines = fs.readFileSync(journalPath, "utf8").split("\n").filter((l) => l.trim().length > 0);
-        for (const line of lines) {
-          try {
-            const rec = JSON.parse(line);
-            if (!journalMeta && rec.type === "run_armed") {
-              journalMeta = rec;
-            }
-            if (rec.type === "run_started") {
-              journalStarted = rec;
-            }
-            if (rec.type === "action_committed") {
-              if (rec.action_seq != null) journalTurns = Math.max(journalTurns, rec.action_seq);
-            }
-            if (rec.type === "run_finalized" || rec.type === "run_failed") {
-              journalOutcome = rec.outcome || (rec.type === "run_failed" ? "failed" : null);
-            }
-          } catch (_err) {}
+
+    // 终态且已有 summary.json 时不再扫 journal.jsonl；未终态时使用分块流式读取
+    const hasTerminalSummary = Boolean(summary && typeof summary === "object" && summary.outcome);
+    if (!hasTerminalSummary) {
+      try {
+        const journalPath = path.join(runDir, "journal.jsonl");
+        if (fs.existsSync(journalPath)) {
+          let firstRecord = null;
+          forEachJsonLineSync(journalPath, (line) => {
+            try {
+              const rec = JSON.parse(line);
+              if (!firstRecord) firstRecord = rec;
+              if (!journalMeta && rec.type === "run_armed") {
+                journalMeta = rec;
+              }
+              if (rec.type === "run_started") {
+                journalStarted = rec;
+              }
+              if (rec.type === "action_committed") {
+                if (rec.action_seq != null) journalTurns = Math.max(journalTurns, rec.action_seq);
+              }
+              if (rec.type === "run_finalized" || rec.type === "run_failed") {
+                journalOutcome = rec.outcome || (rec.type === "run_failed" ? "failed" : null);
+              }
+            } catch (_err) {}
+          });
+          if (!journalMeta && firstRecord) {
+            journalMeta = firstRecord;
+          }
         }
-        if (!journalMeta && lines[0]) {
-          try { journalMeta = JSON.parse(lines[0]); } catch (_e) {}
-        }
-      }
-    } catch (_e) {}
+      } catch (_e) {}
+    }
 
     const modelName =
       manifest.model_name ||
@@ -2465,9 +2522,8 @@ function createAgentRunService({
   }
 
   function summarizeRun(runId) {
-    if (String(runId || "").toLowerCase().startsWith("ext-")) {
-      const extSummary = summarizeExternalRun(runId);
-      if (extSummary) return extSummary;
+    if (isExternalPrefix(runId)) {
+      return summarizeExternalRun(runId);
     }
 
     let meta = finalizeStatus(runId, readRunMeta(runId));
@@ -2645,7 +2701,7 @@ function createAgentRunService({
       try {
         const entries = fs.readdirSync(dir, { withFileTypes: true });
         for (const entry of entries) {
-          if (entry.isDirectory() && /^ext-/i.test(entry.name) && !seen.has(entry.name)) {
+          if (entry.isDirectory() && EXTERNAL_RUN_ID_PATTERN.test(entry.name) && !seen.has(entry.name)) {
             seen.add(entry.name);
             const item = summarizeExternalRun(entry.name, path.join(dir, entry.name));
             if (item) records.push(item);
@@ -2918,21 +2974,20 @@ function createAgentRunService({
 
     let runDir = null;
     let isExternal = false;
-    const extDir = resolveExternalRunsDir(runsDir);
-    const externalCandidates = [
-      path.join(extDir, runId),
-      path.join(runsDir, "external", runId)
-    ];
-    for (const d of externalCandidates) {
-      if (fs.existsSync(d)) {
-        runDir = d;
-        isExternal = true;
-        break;
+    if (isExternalPrefix(runId)) {
+      const dirs = resolveExternalRunDirs(runId);
+      if (!dirs) return null;
+      for (const d of [dirs.primaryDir, dirs.legacyDir]) {
+        if (fs.existsSync(d)) {
+          runDir = d;
+          isExternal = true;
+          break;
+        }
       }
-    }
-    if (!runDir) {
-      const nativeDir = path.join(runsDir, runId);
-      if (fs.existsSync(nativeDir)) {
+    } else {
+      if (!RUN_ID_PATTERN.test(runId)) return null;
+      const nativeDir = resolvePathWithin(runsDir, runId);
+      if (nativeDir && fs.existsSync(nativeDir)) {
         runDir = nativeDir;
       }
     }
@@ -2960,39 +3015,15 @@ function createAgentRunService({
     const eventsPath = path.join(runDir, "agent-events.jsonl");
 
     function forEachJsonLineInFile(filePath, onRecord) {
-      if (!filePath || !fs.existsSync(filePath)) return;
-      const fd = fs.openSync(filePath, "r");
-      try {
-        const buffer = Buffer.alloc(1024 * 1024);
-        // 解码器保留跨块字符，诊断内容与原始日志保持一致。
-        const decoder = new StringDecoder("utf8");
-        let carry = "";
-        let bytes = 0;
-        while ((bytes = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
-          const chunk = carry + decoder.write(buffer.subarray(0, bytes));
-          const lines = chunk.split("\n");
-          carry = lines.pop() || "";
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (trimmed) {
-              try {
-                onRecord(JSON.parse(trimmed));
-              } catch (_e) {}
-            }
-          }
-        }
-        const trimmedCarry = (carry + decoder.end()).trim();
-        if (trimmedCarry) {
-          try {
-            onRecord(JSON.parse(trimmedCarry));
-          } catch (_e) {}
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
+      forEachJsonLineSync(filePath, (trimmed) => {
+        try {
+          onRecord(JSON.parse(trimmed));
+        } catch (_e) {}
+      });
     }
 
     let journalMeta = null;
+    const blobCache = new Map();
     if (fs.existsSync(journalPath)) {
       try {
         forEachJsonLineInFile(journalPath, (ev) => {
@@ -3000,7 +3031,7 @@ function createAgentRunService({
             journalMeta = ev;
           }
           if (ev.type === "action_committed") {
-            const pv = ev.action_record?.post_viewer_state;
+            const pv = resolvePostViewerState(runDir, ev.action_record, blobCache);
             const curRoom = pv?.current_room || ev.action_record?.sanitized_status?.current_room || "level_HxI";
             const player = pv?.player;
             const seq = ev.action_seq || trajectory.length + 1;
@@ -3083,16 +3114,17 @@ function createAgentRunService({
     const windowSize = 50;
     const noveltyWindow = [];
     const seenStateKeys = new Set();
+    let noveltyWindowSum = 0;
     const sampleInterval = trajectory.length > 1000 ? Math.ceil(trajectory.length / 500) : 1;
     for (let i = 0; i < trajectory.length; i++) {
       const cellKey = `${trajectory[i].room}:${trajectory[i].x}:${trajectory[i].y}`;
       const isNovel = seenStateKeys.has(cellKey) ? 0 : 1;
       seenStateKeys.add(cellKey);
       noveltyWindow.push(isNovel);
-      if (noveltyWindow.length > windowSize) noveltyWindow.shift();
+      noveltyWindowSum += isNovel;
+      if (noveltyWindow.length > windowSize) noveltyWindowSum -= noveltyWindow.shift();
       if (i === 0 || i === trajectory.length - 1 || i % sampleInterval === 0) {
-        const sum = noveltyWindow.reduce((a, b) => a + b, 0);
-        const noveltyPct = Math.round((sum / noveltyWindow.length) * 100);
+        const noveltyPct = Math.round((noveltyWindowSum / noveltyWindow.length) * 100);
         noveltyCurve.push({ seq: trajectory[i].seq, pct: noveltyPct });
       }
     }
@@ -3118,12 +3150,12 @@ function createAgentRunService({
       run_id: runId,
       model_name: modelName,
       harness,
-      turns: summary?.actions_total || trajectory.length || 0,
-      max_actions: summary?.max_actions || 256,
-      room_count: summary?.rooms_visited || roomsVisitedSet.size || 1,
-      room_total: 256,
-      gem_count: summary?.gems_collected || gemsCollected || 0,
-      gem_total: 90,
+      turns: summary?.actions_total ?? trajectory.length ?? 0,
+      max_actions: summary?.max_actions ?? manifest.max_actions ?? 256,
+      room_count: summary?.rooms_visited ?? (roomsVisitedSet.size || 1),
+      room_total: summary?.rooms_total ?? 256,
+      gem_count: summary?.gems_collected ?? gemsCollected ?? 0,
+      gem_total: summary?.gems_total ?? 90,
       status: summary?.outcome || (isExternal ? "stopped" : "finished"),
       unique_cells: visitedSet.size || trajectory.length || 0,
       progress_curve: effectiveProgressCurve,
@@ -7172,16 +7204,16 @@ function createAgentRunService({
   }
 
   function deleteRun(runId) {
-    if (String(runId || "").toLowerCase().startsWith("ext-")) {
-      const extDir = resolveExternalRunsDir(runsDir);
-      const extRunDir = path.join(extDir, runId);
-      const legacyRunDir = path.join(runsDir, "external", runId);
-      if (fs.existsSync(extRunDir)) {
-        fs.rmSync(extRunDir, { recursive: true, force: true });
+    if (isExternalPrefix(runId)) {
+      const dirs = resolveExternalRunDirs(runId, { requireValid: true });
+      if (fs.existsSync(dirs.primaryDir)) {
+        fs.rmSync(dirs.primaryDir, { recursive: true, force: true });
       }
-      if (fs.existsSync(legacyRunDir)) {
-        fs.rmSync(legacyRunDir, { recursive: true, force: true });
+      invalidateNoveltyCache(dirs.primaryDir);
+      if (fs.existsSync(dirs.legacyDir)) {
+        fs.rmSync(dirs.legacyDir, { recursive: true, force: true });
       }
+      invalidateNoveltyCache(dirs.legacyDir);
       return { id: runId, deleted: true };
     }
 
@@ -7247,6 +7279,7 @@ function createAgentRunService({
     }
     fs.rmSync(agentWorkspaceRoot, { recursive: true, force: true });
     fs.rmSync(runDir, { recursive: true, force: true });
+    invalidateNoveltyCache(runDir);
     if (meta?.model === "claude") startNextWaitingClaudeRun();
     return { id: runId, deleted: true };
   }
