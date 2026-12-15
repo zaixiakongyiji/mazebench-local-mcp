@@ -1928,32 +1928,70 @@ args = ["mcp"]</code></pre>
         <section class="leaderboard-figure" id="leaderboard-figure" aria-labelledby="bar-title">
           <header class="plot-heading">
             <div>
-              <h2 id="bar-title" data-i18n="lb_gems_title">GEMS COLLECTED</h2>
+              <h2 id="bar-title" data-i18n="lb_gems_title">Gems collected</h2>
             </div>
-            <div class="leaderboard-filters" aria-label="Leaderboard filters">
-              <div class="filter-control">
-                <div class="filter-options" role="group" aria-label="Leaderboard metric">
-                  <button class="filter-option" type="button" data-metric="gems" data-i18n="lb_metric_gems" aria-pressed="true">Gems</button>
-                  <button class="filter-option" type="button" data-metric="rooms" data-i18n="lb_metric_rooms" aria-pressed="false">Rooms</button>
-                </div>
-              </div>
-              <div class="filter-control">
-                <div class="filter-options" role="group" aria-label="Benchmark scope">
-                  <button class="filter-option" type="button" data-scope="standard" data-i18n="lb_scope_standard" aria-pressed="true">≤256 Steps</button>
-                  <button class="filter-option" type="button" data-scope="time_under_60m" data-i18n="lb_scope_time_under_60m" aria-pressed="false">≤60 Min</button>
-                  <button class="filter-option" type="button" data-scope="time_over_60m" data-i18n="lb_scope_time_over_60m" aria-pressed="false">&gt;60 Min</button>
-                  <button class="filter-option" type="button" data-scope="token_limited" data-i18n="lb_scope_token_limited" aria-pressed="false">Token Budget</button>
-                  <button class="filter-option" type="button" data-scope="all" data-i18n="lb_scope_all" aria-pressed="false">All Records</button>
-                </div>
-              </div>
-              <div class="filter-control">
-                <div class="filter-options" role="group" aria-label="Aggregation mode">
-                  <button class="filter-option" type="button" data-agg="per_model" data-i18n="lb_agg_best" aria-pressed="true">Best per Model</button>
-                  <button class="filter-option" type="button" data-agg="all_runs" data-i18n="lb_agg_all" aria-pressed="false">All Records</button>
-                </div>
-              </div>
-            </div>
+            <button id="filters-button" class="filters-button" type="button" aria-expanded="false" aria-controls="leaderboard-filter-panel" aria-haspopup="dialog">
+              <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 6h7m4 0h5M4 12h2m4 0h10M4 18h10m4 0h2"></path>
+                <circle cx="13" cy="6" r="2"></circle>
+                <circle cx="8" cy="12" r="2"></circle>
+                <circle cx="16" cy="18" r="2"></circle>
+              </svg>
+              <span data-i18n="lb_filters">Filters</span>
+            </button>
           </header>
+          <div id="leaderboard-filter-panel" class="leaderboard-filter-panel" role="dialog" aria-labelledby="filter-panel-title" hidden>
+            <div class="filter-panel-header">
+              <div>
+                <h3 id="filter-panel-title" class="filter-panel-title" data-i18n="lb_filters_title">View &amp; filters</h3>
+                <p id="results-count" class="results-count"></p>
+              </div>
+              <button id="filter-panel-done" class="filter-panel-done" type="button" data-i18n="lb_filters_done">Done</button>
+            </div>
+            <div class="filter-row">
+              <span class="filter-row__label" data-i18n="lb_budget_label">Run budget</span>
+              <div class="filter-options" role="group" aria-label="Run budget">
+                <button class="filter-option" type="button" data-budget="token_100m" data-i18n="lb_budget_100m" aria-pressed="false">100M tok</button>
+                <button class="filter-option" type="button" data-budget="token_200m" data-i18n="lb_budget_200m" aria-pressed="false">200M tok</button>
+                <button class="filter-option" type="button" data-budget="all" data-i18n="lb_budget_all" aria-pressed="true">All</button>
+              </div>
+            </div>
+            <div class="filter-row">
+              <span class="filter-row__label" data-i18n="lb_score_label">Score</span>
+              <div class="filter-options" role="group" aria-label="Score metric">
+                <button class="filter-option" type="button" data-metric="gems" aria-pressed="true">
+                  <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="m6 4-3 5 9 11 9-11-3-5Z"></path>
+                    <path d="M3 9h18M9 4 7 9l5 11 5-11-2-5"></path>
+                  </svg>
+                  <span data-i18n="lb_metric_gems">Gems</span>
+                </button>
+                <button class="filter-option" type="button" data-metric="rooms" aria-pressed="false">
+                  <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="4" y="4" width="6" height="6" rx="1.5"></rect>
+                    <rect x="14" y="4" width="6" height="6" rx="1.5"></rect>
+                    <rect x="4" y="14" width="6" height="6" rx="1.5"></rect>
+                    <rect x="14" y="14" width="6" height="6" rx="1.5"></rect>
+                  </svg>
+                  <span data-i18n="lb_metric_rooms">Rooms</span>
+                </button>
+              </div>
+            </div>
+            <div class="filter-row">
+              <span class="filter-row__label" data-i18n="lb_agg_label">Aggregation</span>
+              <div class="filter-options" role="group" aria-label="Aggregation mode">
+                <button class="filter-option" type="button" data-agg="per_model" data-i18n="lb_agg_best" aria-pressed="true">Best Model</button>
+                <button class="filter-option" type="button" data-agg="all_runs" data-i18n="lb_agg_all" aria-pressed="false">All Runs</button>
+              </div>
+            </div>
+            <div class="filter-row">
+              <span class="filter-row__label" data-i18n="lb_sort_label">Sort by</span>
+              <div class="filter-options" role="group" aria-label="Sort order">
+                <button class="filter-option" type="button" data-sort="score" data-i18n="lb_sort_score" aria-pressed="true">Best Score</button>
+                <button class="filter-option" type="button" data-sort="recent" data-i18n="lb_sort_recent" aria-pressed="false">Most Recent</button>
+              </div>
+            </div>
+          </div>
           <p id="bar-description" class="sr-only" data-i18n="lb_bar_description">A horizontal bar leaderboard ranked by the share of MazeBench completed.</p>
           <div id="leaderboard-bars" class="leaderboard-bars" data-metric="gems" role="list" aria-describedby="bar-description">
             <div class="leaderboard-loading"><span class="inline-spinner" aria-hidden="true"></span></div>
@@ -1988,21 +2026,13 @@ args = ["mcp"]</code></pre>
                   <span class="diag-stat-label" data-i18n="lb_moves">MOVES</span>
                   <div class="diag-stat-value"><strong id="diag-moves">0</strong></div>
                 </div>
-                <div class="diag-stat-card">
-                  <span class="diag-stat-label" id="diag-actions-label" data-i18n="lb_max_actions">MAX ACTIONS</span>
-                  <div class="diag-stat-value"><strong id="diag-actions">256</strong></div>
-                </div>
-                <div class="diag-stat-card" id="diag-tokens-card" hidden>
-                  <span class="diag-stat-label" data-i18n="lb_tokens_used">TOKENS USED</span>
+                <div class="diag-stat-card" id="diag-tokens-card">
+                  <span class="diag-stat-label" data-i18n="lb_tokens_used">TOTAL TOKENS</span>
                   <div class="diag-stat-value"><strong id="diag-tokens">-</strong></div>
                 </div>
-                <div class="diag-stat-card" id="diag-cost-card" hidden>
+                <div class="diag-stat-card" id="diag-cost-card">
                   <span class="diag-stat-label" data-i18n="lb_estimated_cost">EST. API COST</span>
                   <div class="diag-stat-value"><strong id="diag-cost">-</strong></div>
-                </div>
-                <div class="diag-stat-card">
-                  <span class="diag-stat-label" data-i18n="lb_status">STATUS</span>
-                  <div class="diag-stat-value"><strong id="diag-status" class="diag-status-pill">STOPPED</strong></div>
                 </div>
               </div>
 

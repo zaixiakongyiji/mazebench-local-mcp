@@ -24,18 +24,26 @@
 
   const state = {
     data: null,
-    metric: "gems",      // "gems" | "rooms"
-    scope: "standard",   // "standard" | "all"
-    agg: "per_model",    // "per_model" | "all_runs"
-    selectedId: ""
+    metric: "gems",       // "gems" | "rooms"
+    budget: "all",        // "token_100m" | "token_200m" | "all"
+    agg: "per_model",     // "per_model" | "all_runs"
+    sort: "score",        // "score" | "recent"
+    selectedId: "",
+    filterPanelOpen: false
   };
 
   const elements = {};
 
   function refreshElements() {
     elements.barTitle = document.querySelector("#bar-title");
+    elements.filtersButton = document.querySelector("#filters-button");
+    elements.filterPanel = document.querySelector("#leaderboard-filter-panel");
+    elements.filterDone = document.querySelector("#filter-panel-done");
+    elements.resultsCount = document.querySelector("#results-count");
     elements.bars = document.querySelector("#leaderboard-bars");
     elements.empty = document.querySelector("#leaderboard-empty");
+    elements.emptyTitle = document.querySelector("#leaderboard-empty strong");
+    elements.emptyDesc = document.querySelector("#leaderboard-empty span");
     elements.detail = document.querySelector("#run-detail, #leaderboard-selected-detail");
     elements.detailEmpty = document.querySelector("#run-detail-empty");
     elements.detailContent = document.querySelector("#run-detail-content");
@@ -45,8 +53,6 @@
     elements.selectedRooms = document.querySelector("#selected-rooms");
     elements.selectedGems = document.querySelector("#selected-gems");
     elements.selectedMoves = document.querySelector("#selected-moves");
-    elements.selectedActions = document.querySelector("#selected-actions");
-    elements.selectedStatus = document.querySelector("#selected-status");
 
     // 全尺寸诊断仪表盘节点
     elements.diagTitle = document.querySelector("#diag-model-title");
@@ -54,13 +60,10 @@
     elements.diagRooms = document.querySelector("#diag-rooms");
     elements.diagGems = document.querySelector("#diag-gems");
     elements.diagMoves = document.querySelector("#diag-moves");
-    elements.diagActions = document.querySelector("#diag-actions");
-    elements.diagActionsLabel = document.querySelector("#diag-actions-label");
     elements.diagTokensCard = document.querySelector("#diag-tokens-card");
     elements.diagTokens = document.querySelector("#diag-tokens");
     elements.diagCostCard = document.querySelector("#diag-cost-card");
     elements.diagCost = document.querySelector("#diag-cost");
-    elements.diagStatus = document.querySelector("#diag-status");
     elements.diagRoomsBadge = document.querySelector("#diag-rooms-badge");
     elements.diagGemsBadge = document.querySelector("#diag-gems-badge");
     elements.diagNoveltyBadge = document.querySelector("#diag-novelty-badge");
@@ -117,7 +120,7 @@
   function updateFilterIndicators() {
     document.querySelectorAll(".filter-options").forEach((group) => {
       const active = group.querySelector(".filter-option[aria-pressed='true']");
-      if (!active) return;
+      if (!active || active.offsetWidth === 0) return;
       const left = active.offsetLeft;
       const width = active.offsetWidth;
       group.style.setProperty("--indicator-x", `${left}px`);
@@ -125,26 +128,88 @@
     });
   }
 
+  function positionFilterPanel() {
+    if (!elements.filtersButton || !elements.filterPanel) return;
+    const rect = elements.filtersButton.getBoundingClientRect();
+    const panelWidth = Math.min(390, window.innerWidth - 32);
+    const left = Math.max(16, Math.min(window.innerWidth - panelWidth - 16, rect.right - panelWidth));
+    const top = Math.min(window.innerHeight - 120, rect.bottom + 10);
+    elements.filterPanel.style.left = `${left}px`;
+    elements.filterPanel.style.top = `${top}px`;
+  }
+
+  function setFilterPanelOpen(nextOpen) {
+    state.filterPanelOpen = Boolean(nextOpen);
+    if (elements.filtersButton) {
+      elements.filtersButton.setAttribute("aria-expanded", state.filterPanelOpen ? "true" : "false");
+    }
+    if (elements.filterPanel) {
+      elements.filterPanel.hidden = !state.filterPanelOpen;
+    }
+    if (state.filterPanelOpen) {
+      positionFilterPanel();
+      requestAnimationFrame(() => updateFilterIndicators());
+    }
+  }
+
+  function syncFiltersButtonState(matchingCount) {
+    if (elements.resultsCount) {
+      elements.resultsCount.textContent = isZh()
+        ? `${matchingCount} 条匹配记录`
+        : `${matchingCount} matching runs`;
+    }
+    if (elements.filtersButton) {
+      const isFiltered = state.budget !== "all" || state.agg !== "per_model" || state.sort !== "score";
+      elements.filtersButton.setAttribute("data-active", isFiltered ? "true" : "false");
+    }
+  }
+
   function wireFilters() {
     refreshElements();
-    // 1. Metric: gems | rooms
-    document.querySelectorAll("[data-metric]").forEach((btn) => {
+
+    if (elements.filtersButton) {
+      elements.filtersButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        setFilterPanelOpen(!state.filterPanelOpen);
+      });
+    }
+
+    if (elements.filterDone) {
+      elements.filterDone.addEventListener("click", () => {
+        setFilterPanelOpen(false);
+      });
+    }
+
+    document.addEventListener("click", (event) => {
+      if (!state.filterPanelOpen) return;
+      if (elements.filterPanel?.contains(event.target) || elements.filtersButton?.contains(event.target)) return;
+      setFilterPanelOpen(false);
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.filterPanelOpen) {
+        setFilterPanelOpen(false);
+      }
+    });
+
+    // 1. Token budget tier: token_100m | token_200m | all
+    document.querySelectorAll("[data-budget]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.metric = btn.dataset.metric;
-        document.querySelectorAll("[data-metric]").forEach((b) => {
-          b.setAttribute("aria-pressed", b.dataset.metric === state.metric ? "true" : "false");
+        state.budget = btn.dataset.budget;
+        document.querySelectorAll("[data-budget]").forEach((b) => {
+          b.setAttribute("aria-pressed", b.dataset.budget === state.budget ? "true" : "false");
         });
         updateFilterIndicators();
         renderView();
       });
     });
 
-    // 2. Scope: standard | all
-    document.querySelectorAll("[data-scope]").forEach((btn) => {
+    // 2. Metric: gems | rooms
+    document.querySelectorAll("[data-metric]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.scope = btn.dataset.scope;
-        document.querySelectorAll("[data-scope]").forEach((b) => {
-          b.setAttribute("aria-pressed", b.dataset.scope === state.scope ? "true" : "false");
+        state.metric = btn.dataset.metric;
+        document.querySelectorAll("[data-metric]").forEach((b) => {
+          b.setAttribute("aria-pressed", b.dataset.metric === state.metric ? "true" : "false");
         });
         updateFilterIndicators();
         renderView();
@@ -157,6 +222,18 @@
         state.agg = btn.dataset.agg;
         document.querySelectorAll("[data-agg]").forEach((b) => {
           b.setAttribute("aria-pressed", b.dataset.agg === state.agg ? "true" : "false");
+        });
+        updateFilterIndicators();
+        renderView();
+      });
+    });
+
+    // 4. Sort order: score | recent
+    document.querySelectorAll("[data-sort]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.sort = btn.dataset.sort;
+        document.querySelectorAll("[data-sort]").forEach((b) => {
+          b.setAttribute("aria-pressed", b.dataset.sort === state.sort ? "true" : "false");
         });
         updateFilterIndicators();
         renderView();
@@ -180,11 +257,48 @@
     }
   }
 
+  function deriveTokenTierEntries(targetTokens) {
+    const allDim = state.metric === "rooms" ? state.data?.all?.by_rooms : state.data?.all?.by_gems;
+    const allRuns = (allDim && allDim.all_runs) || [];
+    const matched = allRuns.filter((item) => Boolean(item.is_token_limited) && Number(item.max_tokens) === targetTokens);
+    if (state.agg === "all_runs") return matched;
+    // 同模型仅保留最佳一条（all_runs 已按分数降序排列）
+    const seen = new Set();
+    const bestPerModel = [];
+    for (const item of matched) {
+      const key = String(item.model_name || item.model || "").trim().toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      bestPerModel.push(item);
+    }
+    return bestPerModel;
+  }
+
   function getActiveEntries() {
     if (!state.data) return [];
-    const scopeData = state.data?.[state.scope] || { by_rooms: { per_model: [], all_runs: [] }, by_gems: { per_model: [], all_runs: [] } };
-    const dimension = state.metric === "rooms" ? scopeData.by_rooms : scopeData.by_gems;
-    return (dimension && dimension[state.agg]) || [];
+    let entries = [];
+    if (state.data[state.budget]) {
+      const scopeData = state.data[state.budget];
+      const dimension = state.metric === "rooms" ? scopeData.by_rooms : scopeData.by_gems;
+      entries = [...((dimension && dimension[state.agg]) || [])];
+    } else if (state.budget === "token_100m") {
+      entries = deriveTokenTierEntries(100_000_000);
+    } else if (state.budget === "token_200m") {
+      entries = deriveTokenTierEntries(200_000_000);
+    } else {
+      const allData = state.data.all || { by_rooms: { per_model: [], all_runs: [] }, by_gems: { per_model: [], all_runs: [] } };
+      const dimension = state.metric === "rooms" ? allData.by_rooms : allData.by_gems;
+      entries = [...((dimension && dimension[state.agg]) || [])];
+    }
+
+    if (state.sort === "recent") {
+      entries.sort((a, b) => {
+        const cmp = String(b.created_at || "").localeCompare(String(a.created_at || ""));
+        return cmp !== 0 ? cmp : String(b.id || "").localeCompare(String(a.id || ""));
+      });
+    }
+
+    return entries;
   }
 
   function isZh() {
@@ -205,18 +319,33 @@
     refreshElements();
     if (!elements.bars) return;
 
-    // 标题更新 (全大写 Orbitron / 中文)
+    // 严格单语标题更新
     if (elements.barTitle) {
       if (isZh()) {
-        elements.barTitle.textContent = state.metric === "rooms" ? "探索最多房间 (ROOMS VISITED)" : "收集最多宝石 (GEMS COLLECTED)";
+        elements.barTitle.textContent = state.metric === "rooms" ? "探索最多房间" : "收集最多宝石";
       } else {
-        elements.barTitle.textContent = state.metric === "rooms" ? "ROOMS VISITED" : "GEMS COLLECTED";
+        elements.barTitle.textContent = state.metric === "rooms" ? "Rooms visited" : "Gems collected";
       }
     }
 
     const entries = getActiveEntries();
+    syncFiltersButtonState(entries.length);
 
     if (elements.empty) {
+      const hasAnyRuns = Number(state.data?.total_named_runs || 0) > 0;
+      if (elements.emptyTitle && elements.emptyDesc) {
+        if (hasAnyRuns) {
+          elements.emptyTitle.textContent = isZh() ? "当前筛选条件下暂无匹配记录" : "No runs match the current filters";
+          elements.emptyDesc.textContent = isZh()
+            ? "可切换 Token 档位或选择「全部」查看所有评测记录。"
+            : "Try switching the token budget tier or selecting All to see every run.";
+        } else {
+          elements.emptyTitle.textContent = isZh() ? "暂无带模型名称的评测记录" : "No named agent runs yet";
+          elements.emptyDesc.textContent = isZh()
+            ? "创建场次或通过 MCP 运行评测时输入模型名称，即可登上荣誉榜！"
+            : "Specify a model name when launching runs or via MCP to appear on the leaderboard!";
+        }
+      }
       elements.empty.hidden = entries.length > 0;
       elements.empty.style.display = entries.length > 0 ? "none" : "flex";
     }
@@ -236,7 +365,7 @@
     elements.bars.replaceChildren(...entries.map((entry, index) => createLeaderboardBar(entry, index)));
 
     renderDetail(entries.find((e) => e.id === state.selectedId) || entries[0]);
-    updateFilterIndicators();
+    if (state.filterPanelOpen) updateFilterIndicators();
   }
 
   function createLeaderboardBar(entry, index) {
@@ -292,7 +421,7 @@
     } else if (entry.is_time_limited && entry.duration_ms) {
       const mins = Math.round(Number(entry.duration_ms) / 60000);
       metaParts.push(mins >= 1 ? `⏱️ ${mins}m` : `⏱️ ${Math.round(Number(entry.duration_ms) / 1000)}s`);
-    } else if (entry.max_actions && state.scope !== "standard" && entry.max_actions !== 256) {
+    } else if (entry.max_actions && entry.max_actions !== 256) {
       metaParts.push(`🎯 ${entry.max_actions}`);
     }
     const costStr = formatCostUsd(estCost);
@@ -869,93 +998,36 @@
       `;
     }
 
-    const isTokenLimited = Boolean(entry.is_token_limited || entry.max_tokens);
     const entryTokenUsage = entry.token_usage || null;
     const entryTokensUsed = entry.tokens_used ?? entryTokenUsage?.total_tokens ?? null;
     const entryCostUsd = entry.estimated_cost_usd ?? entryTokenUsage?.estimated_cost_usd ?? null;
 
     if (elements.diagRooms) elements.diagRooms.textContent = entry.room_count || 1;
     if (elements.diagGems) elements.diagGems.textContent = entry.gem_count || 0;
-    if (elements.diagMoves) elements.diagMoves.textContent = Number(entry.turns ?? entry.moves ?? 0).toLocaleString();
-    if (elements.diagActions) {
-      if (isTokenLimited) {
-        const tokenLabel = entry.limit_label || formatCompactTokens(entry.max_tokens);
-        elements.diagActions.textContent = `🪙 ${tokenLabel}`;
-        if (elements.diagActionsLabel) {
-          elements.diagActionsLabel.dataset.i18n = "lb_token_limit";
-          elements.diagActionsLabel.textContent = isZh() ? "Token 限制" : "TOKEN BUDGET";
-        }
-      } else if (entry.is_time_limited && entry.duration_ms) {
-        const mins = Math.round(Number(entry.duration_ms) / 60000);
-        elements.diagActions.textContent = mins >= 1 ? `${mins}m limit` : `${Math.round(Number(entry.duration_ms) / 1000)}s limit`;
-        if (elements.diagActionsLabel) {
-          elements.diagActionsLabel.dataset.i18n = "lb_time_limit";
-          elements.diagActionsLabel.textContent = isZh() ? "时间限制" : "TIME LIMIT";
-        }
-      } else {
-        elements.diagActions.textContent = entry.max_actions || 256;
-        if (elements.diagActionsLabel) {
-          elements.diagActionsLabel.dataset.i18n = "lb_max_actions";
-          elements.diagActionsLabel.textContent = isZh() ? "步数上限" : "MAX ACTIONS";
-        }
-      }
-    }
+    if (elements.diagMoves) elements.diagMoves.textContent = Number(entry.turns ?? entry.moves ?? 0).toLocaleString("en-US");
 
-    // 更新诊断面板的 Token 消耗与预估费用卡片（空值保护）
-    function syncDiagTokenCards(maxTok, tokUsed, costUsd) {
-      const hasTok = Boolean(maxTok || tokUsed != null);
-      const hasCost = costUsd != null;
+    // 更新诊断面板的 Token 总量与预估费用卡片（精确千分位整数格式）
+    function syncDiagTokenCards(tokUsed, costUsd) {
       if (elements.diagTokensCard && elements.diagTokens) {
-        elements.diagTokensCard.hidden = !hasTok;
-        if (hasTok) {
-          elements.diagTokens.textContent = tokUsed != null
-            ? (maxTok ? `${formatCompactTokens(tokUsed)} / ${formatCompactTokens(maxTok)}` : formatCompactTokens(tokUsed))
-            : `0 / ${formatCompactTokens(maxTok)}`;
-        }
+        elements.diagTokensCard.hidden = false;
+        elements.diagTokens.textContent = tokUsed != null
+          ? Number(tokUsed).toLocaleString("en-US")
+          : "-";
       }
       if (elements.diagCostCard && elements.diagCost) {
-        elements.diagCostCard.hidden = !(hasTok || hasCost);
-        if (hasTok || hasCost) {
-          elements.diagCost.textContent = formatCostUsd(costUsd) || (isZh() ? "暂无定价" : "N/A");
-        }
+        elements.diagCostCard.hidden = false;
+        elements.diagCost.textContent = formatCostUsd(costUsd) || (isZh() ? "暂无定价" : "N/A");
       }
     }
-    syncDiagTokenCards(entry.max_tokens || null, entryTokensUsed, entryCostUsd);
-
-    if (elements.diagStatus) {
-      const rawStatus = (entry.status || (entry.complete ? "FINISHED" : "ACTIVE")).toUpperCase();
-      if (isZh()) {
-        const statusMap = {
-          STOPPED: "已终止 (STOPPED)",
-          FINISHED: "已完成 (FINISHED)",
-          ACTIVE: "运行中 (ACTIVE)",
-          RUNNING: "运行中 (RUNNING)",
-          FAILED: "失败 (FAILED)"
-        };
-        elements.diagStatus.textContent = statusMap[rawStatus] || rawStatus;
-      } else {
-        elements.diagStatus.textContent = rawStatus;
-      }
-    }
+    syncDiagTokenCards(entryTokensUsed, entryCostUsd);
 
     if (elements.selectedRooms) elements.selectedRooms.textContent = `${entry.room_count} / ${entry.room_total || 256}`;
     if (elements.selectedGems) elements.selectedGems.textContent = `${entry.gem_count} / ${entry.gem_total || 90}`;
-    if (elements.selectedMoves) elements.selectedMoves.textContent = `${Number(entry.moves ?? entry.turns ?? 0).toLocaleString()}`;
-    if (elements.selectedActions) {
-      if (isTokenLimited) {
-        elements.selectedActions.textContent = `🪙 ${entry.limit_label || formatCompactTokens(entry.max_tokens)}`;
-      } else if (entry.is_time_limited && entry.duration_ms) {
-        const mins = Math.round(Number(entry.duration_ms) / 60000);
-        elements.selectedActions.textContent = mins >= 1 ? `${mins}m limit` : `${Math.round(Number(entry.duration_ms) / 1000)}s limit`;
-      } else {
-        elements.selectedActions.textContent = `${entry.max_actions || 256}`;
-      }
-    }
-    if (elements.selectedStatus) elements.selectedStatus.textContent = entry.status || (entry.complete ? "finished" : "active");
+    if (elements.selectedMoves) elements.selectedMoves.textContent = `${Number(entry.moves ?? entry.turns ?? 0).toLocaleString("en-US")}`;
 
     if (elements.diagSourceLink) {
       elements.diagSourceLink.href = entry.url;
-      elements.diagSourceLink.textContent = window.i18n?.t("lb_open_run") || "Open agent run →";
+      elements.diagSourceLink.textContent = window.i18n?.t("lb_open_run") || (isZh() ? "查看完整评测 →" : "Open agent run →");
     }
     if (elements.sourceLink) elements.sourceLink.href = entry.url;
 
@@ -968,21 +1040,11 @@
       .then((diag) => {
         if (!diag || currentPlayback.runId !== entry.id) return;
         if (diag.turns != null && elements.diagMoves) {
-          elements.diagMoves.textContent = Number(diag.turns).toLocaleString();
+          elements.diagMoves.textContent = Number(diag.turns).toLocaleString("en-US");
         }
-        const diagMaxTok = diag.max_tokens ?? entry.max_tokens ?? null;
         const diagTokUsed = diag.token_usage?.total_tokens ?? entryTokensUsed;
         const diagCostUsd = diag.token_usage?.estimated_cost_usd ?? entryCostUsd;
-        if (diag.is_token_limited || diagMaxTok) {
-          if (elements.diagActions) {
-            elements.diagActions.textContent = `🪙 ${entry.limit_label || formatCompactTokens(diagMaxTok)}`;
-          }
-          if (elements.diagActionsLabel) {
-            elements.diagActionsLabel.dataset.i18n = "lb_token_limit";
-            elements.diagActionsLabel.textContent = isZh() ? "Token 限制" : "TOKEN BUDGET";
-          }
-        }
-        syncDiagTokenCards(diagMaxTok, diagTokUsed, diagCostUsd);
+        syncDiagTokenCards(diagTokUsed, diagCostUsd);
         if (elements.diagUniqueCells) {
           const count = diag.unique_cells || diag.trajectory?.length || 0;
           elements.diagUniqueCells.textContent = isZh()
@@ -1010,12 +1072,24 @@
   }
 
   window.addEventListener("resize", () => {
-    updateFilterIndicators();
+    if (state.filterPanelOpen) {
+      positionFilterPanel();
+      updateFilterIndicators();
+    }
   });
+
+  window.addEventListener("scroll", () => {
+    if (state.filterPanelOpen) {
+      positionFilterPanel();
+    }
+  }, { passive: true });
 
   function onLanguageSwitch() {
     if (window.i18n?.applyI18n) window.i18n.applyI18n();
     renderView();
+    if (state.filterPanelOpen) {
+      requestAnimationFrame(() => updateFilterIndicators());
+    }
   }
 
   document.addEventListener("languagechange", onLanguageSwitch);

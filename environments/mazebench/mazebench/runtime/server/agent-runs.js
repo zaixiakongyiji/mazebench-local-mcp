@@ -2921,6 +2921,10 @@ function createAgentRunService({
     return Boolean(run.is_token_limited);
   }
 
+  function isTokenTierRun(run, targetTokens) {
+    return isTokenLimitedRun(run) && Number(run.max_tokens) === targetTokens;
+  }
+
   function isUnder60Min(run) {
     if (!run.is_time_limited) return false;
     if (run.duration_ms != null) {
@@ -3027,6 +3031,8 @@ function createAgentRunService({
     const timeUnder60Runs = namedRuns.filter(isUnder60Min);
     const timeOver60Runs = namedRuns.filter(isOver60Min);
     const tokenLimitedRuns = namedRuns.filter(isTokenLimitedRun);
+    const token100mRuns = namedRuns.filter((run) => isTokenTierRun(run, 100_000_000));
+    const token200mRuns = namedRuns.filter((run) => isTokenTierRun(run, 200_000_000));
 
     return {
       total_named_runs: namedRuns.length,
@@ -3034,6 +3040,8 @@ function createAgentRunService({
       time_under_60m: buildLeaderboardRankings(timeUnder60Runs, formatLeaderboardItem),
       time_over_60m: buildLeaderboardRankings(timeOver60Runs, formatLeaderboardItem),
       token_limited: buildLeaderboardRankings(tokenLimitedRuns, formatLeaderboardItem),
+      token_100m: buildLeaderboardRankings(token100mRuns, formatLeaderboardItem),
+      token_200m: buildLeaderboardRankings(token200mRuns, formatLeaderboardItem),
       all: buildLeaderboardRankings(namedRuns, formatLeaderboardItem)
     };
   }

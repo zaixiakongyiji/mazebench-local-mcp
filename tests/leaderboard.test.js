@@ -48,11 +48,18 @@ function createTestExternalRun(runId, data) {
     route: Array.from({ length: data.rooms || 1 }, (_, i) => `level_room_${i}`),
     progress_curve: []
   };
+  if (data.max_tokens !== undefined && data.max_tokens !== null) {
+    manifestData.max_tokens = data.max_tokens;
+    manifestData.duration_ms = null;
+  }
   if (manifestData.max_actions !== undefined) {
     summaryData.max_actions = manifestData.max_actions;
   }
-  if (manifestData.duration_ms !== undefined) {
+  if (manifestData.duration_ms !== undefined && manifestData.duration_ms !== null) {
     summaryData.duration_ms = manifestData.duration_ms;
+  }
+  if (manifestData.max_tokens !== undefined) {
+    summaryData.max_tokens = manifestData.max_tokens;
   }
 
   fs.writeFileSync(path.join(runDir, "manifest.json"), JSON.stringify(manifestData));
@@ -365,6 +372,64 @@ try {
     } finally {
       fs.readFileSync = origReadFileSync;
       fs.rmSync(novRunDir, { recursive: true, force: true });
+    }
+  }
+
+  // 9. 验证 Token 精确分档（token_100m 不包含 50M，token_200m 仅包含 200M）
+  {
+    const tierRunIds = ["ext-tier-50m", "ext-tier-100m", "ext-tier-200m"];
+    createTestExternalRun("ext-tier-50m", {
+      model_name: "Tier Test Model",
+      rooms: 30,
+      gems: 25,
+      actions: 400,
+      max_actions: null,
+      max_tokens: 50_000_000,
+      created_at: "2026-08-02T10:00:00.000Z"
+    });
+    createTestExternalRun("ext-tier-100m", {
+      model_name: "Tier Test Model",
+      rooms: 18,
+      gems: 14,
+      actions: 350,
+      max_actions: null,
+      max_tokens: 100_000_000,
+      created_at: "2026-08-02T11:00:00.000Z"
+    });
+    createTestExternalRun("ext-tier-200m", {
+      model_name: "Tier Test Model",
+      rooms: 40,
+      gems: 32,
+      actions: 600,
+      max_actions: null,
+      max_tokens: 200_000_000,
+      created_at: "2026-08-02T12:00:00.000Z"
+    });
+    try {
+      const tieredLb = service.getLeaderboard();
+      assert.deepEqual(
+        tieredLb.token_100m.by_gems.all_runs.map((r) => r.id),
+        ["ext-tier-100m"],
+        "token_100m must strictly match 100M runs and exclude 50M/200M"
+      );
+      assert.deepEqual(
+        tieredLb.token_100m.by_gems.per_model.map((r) => r.id),
+        ["ext-tier-100m"]
+      );
+      assert.deepEqual(
+        tieredLb.token_200m.by_gems.all_runs.map((r) => r.id),
+        ["ext-tier-200m"],
+        "token_200m must strictly match 200M runs"
+      );
+      assert.equal(
+        tieredLb.token_limited.by_gems.all_runs.length,
+        3,
+        "token_limited keeps all token-budgeted runs across tiers"
+      );
+    } finally {
+      for (const id of tierRunIds) {
+        fs.rmSync(path.join(extRunsDir, id), { recursive: true, force: true });
+      }
     }
   }
 
