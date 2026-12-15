@@ -13,6 +13,8 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const DEFAULT_MAX_TOKENS = 200_000_000;
 const MIN_MAX_TOKENS = 1000;
 const MAX_MAX_TOKENS = 10_000_000_000;
+const DEFAULT_MAX_CONSECUTIVE_IDLE_NUDGES = 5;
+const DEFAULT_MAX_TOTAL_IDLE_NUDGES = 25;
 const VALID_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const TERMINAL_OUTCOMES = new Set(["won", "action_limit", "timed_out", "token_limit", "cancelled", "failed"]);
 
@@ -722,6 +724,12 @@ function startPiSession(options = {}) {
   const onRunBound = typeof options.onRunBound === "function" ? options.onRunBound : () => {};
   const resumePollIntervalMs = Math.max(50, Number(options.resumePollIntervalMs || 2000));
   const stopTimeoutMs = Math.max(200, Number(options.stopTimeoutMs || 4000));
+  const maxConsecutiveIdleNudges = Number.isInteger(options.maxConsecutiveIdleNudges) && options.maxConsecutiveIdleNudges >= 0
+    ? options.maxConsecutiveIdleNudges
+    : DEFAULT_MAX_CONSECUTIVE_IDLE_NUDGES;
+  const maxTotalIdleNudges = Number.isInteger(options.maxTotalIdleNudges) && options.maxTotalIdleNudges >= 0
+    ? options.maxTotalIdleNudges
+    : DEFAULT_MAX_TOTAL_IDLE_NUDGES;
 
   let child = null;
   let isolatedPaths = null;
@@ -1047,6 +1055,11 @@ function startPiSession(options = {}) {
     let consecutiveZeroUsageTurns = 0;
     let zeroUsageWarning = false;
     let pendingResumeApproval = null;
+    let budgetExhaustedSeen = false;
+    let lastAssistantStopReason = null;
+    let consecutiveIdleNudges = 0;
+    let totalIdleNudges = 0;
+    let idleNudgeCheckInFlight = false;
     const pendingTurnReports = [];
     let reportQueue = Promise.resolve();
     let shuttingDownChild = false;
@@ -1172,6 +1185,7 @@ function startPiSession(options = {}) {
 
       if (type === "message_end" && record.message?.role === "assistant") {
         const stopReason = String(record.message.stopReason || "");
+        lastAssistantStopReason = stopReason || null;
         const isErrorOrAbort = stopReason === "error" || stopReason === "aborted";
         const { delta, pricing_source, api_pricing } = estimateTurnCost({
           usage: record.message.usage || {},
@@ -1203,6 +1217,9 @@ function startPiSession(options = {}) {
         }
 
         const exhausted = Boolean(maxTokens > 0 && usedTokens >= maxTokens);
+        if (exhausted) {
+          budgetExhaustedSeen = true;
+        }
         const payload = {
           operation_id: `tok-${effectiveRunnerId}-${++opSeq}`,
           event_kind: "turn",
@@ -1231,6 +1248,9 @@ function startPiSession(options = {}) {
         });
         usedTokens += delta.total_tokens;
         const exhausted = Boolean(maxTokens > 0 && usedTokens >= maxTokens);
+        if (exhausted) {
+          budgetExhaustedSeen = true;
+        }
         const payload = {
           operation_id: `tok-${effectiveRunnerId}-${++opSeq}`,
           event_kind: "compaction",
@@ -1251,6 +1271,7 @@ function startPiSession(options = {}) {
       if (type === "entry_appended") {
         const entry = record.entry;
         if (entry?.customType === "mazebench_budget_exhausted") {
+          budgetExhaustedSeen = true;
           const payload = {
             operation_id: `tok-${effectiveRunnerId}-${++opSeq}`,
             event_kind: "budget_exhausted",
@@ -1280,6 +1301,10 @@ function startPiSession(options = {}) {
       if (type === "tool_execution_end") {
         const toolName = String(record.toolName || "");
         const parsed = parseToolResultText(record.result);
+
+        if (toolName.startsWith("mcp__mazebench__") && !record.isError) {
+          consecutiveIdleNudges = 0;
+        }
 
         if (toolName === "mcp__mazebench__start" && !record.isError && parsed?.run_id) {
           boundRunId = parsed.run_id;
@@ -1341,7 +1366,87 @@ function startPiSession(options = {}) {
         if (boundRunId && pendingTurnReports.length > 0) {
           flushPendingReports(boundRunId);
         }
-        initiateOrderlyClose("agent_settled");
+
+        const hitNudgeCap = (
+          (maxConsecutiveIdleNudges > 0 && consecutiveIdleNudges >= maxConsecutiveIdleNudges)
+          || (maxTotalIdleNudges > 0 && totalIdleNudges >= maxTotalIdleNudges)
+        );
+        const canAutoNudge = Boolean(
+          boundRunId
+          && !stopped
+          && !shuttingDownChild
+          && !runEnded
+          && !budgetExhaustedSeen
+          && !record.aborted
+          && lastAssistantStopReason !== "error"
+          && lastAssistantStopReason !== "aborted"
+          && !(maxTokens > 0 && usedTokens >= maxTokens)
+          && maxConsecutiveIdleNudges > 0
+          && maxTotalIdleNudges > 0
+          && !hitNudgeCap
+        );
+
+        if (!canAutoNudge) {
+          const closeReason = hitNudgeCap && boundRunId && !runEnded
+            ? `agent_settled_max_nudges(consecutive=${consecutiveIdleNudges},total=${totalIdleNudges})`
+            : "agent_settled";
+          initiateOrderlyClose(closeReason);
+          return;
+        }
+
+        if (idleNudgeCheckInFlight) {
+          return;
+        }
+        idleNudgeCheckInFlight = true;
+
+        // 等待在途 token 上报落账并向服务端核验最新状态后再决定是否自动续推
+        reportQueue.finally(async () => {
+          try {
+            if (stopped || shuttingDownChild || runEnded || budgetExhaustedSeen || (maxTokens > 0 && usedTokens >= maxTokens)) {
+              initiateOrderlyClose("agent_settled");
+              return;
+            }
+            let latestBudget;
+            try {
+              latestBudget = await fetchTokenBudget(boundRunId);
+            } catch (err) {
+              log(`Auto-continue budget check failed for ${boundRunId}: ${err.message}`);
+              initiateOrderlyClose("agent_settled_budget_check_failed");
+              return;
+            }
+            if (stopped || shuttingDownChild || runEnded) {
+              return;
+            }
+            if (latestBudget) {
+              if (Number.isSafeInteger(latestBudget.tokens_used)) {
+                usedTokens = Math.max(usedTokens, latestBudget.tokens_used);
+              }
+              if (latestBudget.ended || latestBudget.token_budget_exhausted || (maxTokens > 0 && usedTokens >= maxTokens)) {
+                runEnded = true;
+                lastOutcome = latestBudget.outcome || latestBudget.status || lastOutcome;
+                initiateOrderlyClose(`agent_settled_server_ended:${lastOutcome || "ended"}`);
+                return;
+              }
+            }
+
+            consecutiveIdleNudges += 1;
+            totalIdleNudges += 1;
+            const remainingHint = maxTokens > 0
+              ? ` (${Math.max(0, maxTokens - usedTokens).toLocaleString("en-US")} tokens remaining of ${maxTokens.toLocaleString("en-US")})`
+              : "";
+            log(`Agent settled while run ${boundRunId} is still active; sending auto-continue nudge ${consecutiveIdleNudges}/${maxConsecutiveIdleNudges} (total ${totalIdleNudges}/${maxTotalIdleNudges})${remainingHint}.`);
+            const sent = sendRpcCommand({
+              id: `auto-continue-${totalIdleNudges}-${Date.now()}`,
+              type: "prompt",
+              message: `The MazeBench run is still active (ended=false)${remainingHint}. Do not stop to summarize or ask for confirmation. Continue calling MazeBench game tools (mcp__mazebench__*) until the server reports ended=true.`
+            });
+            if (!sent) {
+              initiateOrderlyClose("agent_settled_nudge_send_failed");
+            }
+          } finally {
+            idleNudgeCheckInFlight = false;
+          }
+        });
       }
     };
 

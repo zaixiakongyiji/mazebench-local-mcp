@@ -1111,3 +1111,298 @@ test("Startup stop() race: cancelling during in-flight auth or pre-spawn HTTP ne
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("agent_settled auto-continue: nudges active run, resets counter after tool progress, and stops on server ended", async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mb-pi-nudge-ok-"));
+  const dataHome = path.join(tempRoot, "data-home");
+  const sourcePiDir = path.join(tempRoot, "pi-agent");
+  fs.mkdirSync(dataHome, { recursive: true });
+  fs.mkdirSync(sourcePiDir, { recursive: true });
+  fs.writeFileSync(path.join(sourcePiDir, "auth.json"), JSON.stringify({ "google-ai-ultra": { access: "tok" } }), "utf8");
+
+  let totalUsed = 0;
+  let serverEnded = false;
+  const budgetChecks = [];
+  const mockServer = await startMockServer((req, res, { body }) => {
+    if (req.method === "POST" && req.url === "/api/external-play/runner/session") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ runner_token: "run_nudge_tok", runner_id: "runner-nudge-1", instance_id: "srv-nudge" }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/api/external-play/runs") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ active_run_id: "ext-nudge-1", runs: [{ run_id: "ext-nudge-1", max_tokens: 5000 }] }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/external-play/runs/ext-nudge-1/token-usage") {
+      totalUsed += Number(body?.delta?.total_tokens || 0);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run_id: "ext-nudge-1", ended: serverEnded, outcome: serverEnded ? "won" : null, tokens_used: totalUsed }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/api/external-play/runs/ext-nudge-1/token-budget") {
+      budgetChecks.push({ totalUsed, serverEnded });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        run_id: "ext-nudge-1",
+        status: serverEnded ? "won" : "active",
+        ended: serverEnded,
+        outcome: serverEnded ? "won" : null,
+        max_tokens: 5000,
+        tokens_used: totalUsed,
+        tokens_remaining: Math.max(0, 5000 - totalUsed),
+        token_budget_exhausted: totalUsed >= 5000
+      }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+
+  fs.writeFileSync(
+    path.join(dataHome, "server.json"),
+    JSON.stringify({ url: mockServer.url, instance_id: "srv-nudge", runner_bootstrap_nonce: "nonce-nudge" }),
+    "utf8"
+  );
+
+  const promptsFile = path.join(tempRoot, "prompts.json");
+  const fakePi = createFakePiScript(tempRoot, `
+    const fs = require("fs");
+    const prompts = [];
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const cmd = JSON.parse(line);
+        if (cmd.type !== "prompt") continue;
+        prompts.push(cmd.message);
+        fs.writeFileSync(${JSON.stringify(promptsFile)}, JSON.stringify(prompts));
+        if (prompts.length === 1) {
+          // 首次认领后输出纯文本总结触发 agent_settled（此时仅用 500/5000 tokens）
+          process.stdout.write(JSON.stringify({
+            type: "tool_execution_end",
+            toolName: "mcp__mazebench__start",
+            isError: false,
+            result: { content: [{ type: "text", text: JSON.stringify({ run_id: "ext-nudge-1", max_tokens: 5000, ended: false }) }] }
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({
+            type: "message_end",
+            message: { role: "assistant", stopReason: "stop", usage: { input: 400, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 500 } }
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
+        } else if (prompts.length === 2) {
+          // 收到第 1 次续推后调用游戏工具（重置连续计数），随后再次早退
+          process.stdout.write(JSON.stringify({
+            type: "tool_execution_end",
+            toolName: "mcp__mazebench__up",
+            isError: false,
+            result: { content: [{ type: "text", text: JSON.stringify({ ended: false }) }] }
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({
+            type: "message_end",
+            message: { role: "assistant", stopReason: "stop", usage: { input: 300, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 400 } }
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
+        } else if (prompts.length === 3) {
+          // 收到第 2 次续推后正常通关结束
+          process.stdout.write(JSON.stringify({
+            type: "message_end",
+            message: { role: "assistant", stopReason: "stop", usage: { input: 200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 300 } }
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({
+            type: "tool_execution_end",
+            toolName: "mcp__mazebench__right",
+            isError: false,
+            result: { content: [{ type: "text", text: JSON.stringify({ ended: true, outcome: "won" }) }] }
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
+        }
+      }
+    });
+    process.stdin.on("end", () => process.exit(0));
+  `);
+
+  try {
+    // 故意把连续上限设为 1，验证第 2 轮调用工具后连续计数已清零，才能成功触发第 2 次续推
+    const res = await runPiSession({
+      dataHome,
+      rootDir: ROOT_DIR,
+      sourcePiAgentDir: sourcePiDir,
+      piBin: fakePi,
+      model: "google-ai-ultra/gemini-3.5-flash-lite",
+      maxConsecutiveIdleNudges: 1,
+      maxTotalIdleNudges: 5,
+      quiet: true
+    });
+    assert.equal(res.ended, true);
+    assert.equal(res.outcome, "won");
+    assert.equal(res.tokens_used, 1200);
+    const prompts = JSON.parse(fs.readFileSync(promptsFile, "utf8"));
+    assert.equal(prompts.length, 3, "Expected initial prompt + 2 auto-continue nudges");
+    assert.match(prompts[1], /ended=false/);
+    assert.match(prompts[1], /4,500 tokens remaining/);
+    assert.match(prompts[2], /4,100 tokens remaining/);
+    assert.equal(budgetChecks.length, 2, "Must query server token-budget before each nudge");
+  } finally {
+    await mockServer.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("agent_settled auto-continue caps consecutive nudges and never nudges on error or budget_exhausted", async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mb-pi-nudge-cap-"));
+  const dataHome = path.join(tempRoot, "data-home");
+  const sourcePiDir = path.join(tempRoot, "pi-agent");
+  fs.mkdirSync(dataHome, { recursive: true });
+  fs.mkdirSync(sourcePiDir, { recursive: true });
+  fs.writeFileSync(path.join(sourcePiDir, "auth.json"), JSON.stringify({ "google-ai-ultra": { access: "tok" } }), "utf8");
+
+  let totalUsed = 0;
+  const mockServer = await startMockServer((req, res, { body }) => {
+    if (req.method === "POST" && req.url === "/api/external-play/runner/session") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ runner_token: "run_cap_tok", runner_id: "runner-cap-1", instance_id: "srv-cap" }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/api/external-play/runs") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ active_run_id: "ext-cap-1", runs: [{ run_id: "ext-cap-1", max_tokens: 10000 }] }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/external-play/runs/ext-cap-1/token-usage") {
+      totalUsed += Number(body?.delta?.total_tokens || 0);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run_id: "ext-cap-1", ended: Boolean(body?.budget_exhausted), outcome: body?.budget_exhausted ? "token_limit" : null, tokens_used: totalUsed }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/api/external-play/runs/ext-cap-1/token-budget") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        run_id: "ext-cap-1",
+        status: "active",
+        ended: false,
+        outcome: null,
+        max_tokens: 10000,
+        tokens_used: totalUsed,
+        tokens_remaining: Math.max(0, 10000 - totalUsed),
+        token_budget_exhausted: false
+      }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+
+  fs.writeFileSync(
+    path.join(dataHome, "server.json"),
+    JSON.stringify({ url: mockServer.url, instance_id: "srv-cap", runner_bootstrap_nonce: "nonce-cap" }),
+    "utf8"
+  );
+
+  // 场景 A：模型连续输出纯文本不调工具，超过 maxConsecutiveIdleNudges=2 后自动停机防死循环
+  const promptsCapFile = path.join(tempRoot, "prompts-cap.json");
+  const fakePiCap = createFakePiScript(tempRoot, `
+    const fs = require("fs");
+    const prompts = [];
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const cmd = JSON.parse(line);
+        if (cmd.type !== "prompt") continue;
+        prompts.push(cmd.message);
+        fs.writeFileSync(${JSON.stringify(promptsCapFile)}, JSON.stringify(prompts));
+        if (prompts.length === 1) {
+          process.stdout.write(JSON.stringify({
+            type: "tool_execution_end",
+            toolName: "mcp__mazebench__start",
+            isError: false,
+            result: { content: [{ type: "text", text: JSON.stringify({ run_id: "ext-cap-1", max_tokens: 10000, ended: false }) }] }
+          }) + "\\n");
+        }
+        process.stdout.write(JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", stopReason: "stop", usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150 } }
+        }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
+      }
+    });
+    process.stdin.on("end", () => process.exit(0));
+  `);
+
+  // 场景 B：遇到 stopReason="error" 时绝对不续推
+  const promptsErrFile = path.join(tempRoot, "prompts-err.json");
+  const fakePiErr = createFakePiScript(tempRoot, `
+    const fs = require("fs");
+    const prompts = [];
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const cmd = JSON.parse(line);
+        if (cmd.type !== "prompt") continue;
+        prompts.push(cmd.message);
+        fs.writeFileSync(${JSON.stringify(promptsErrFile)}, JSON.stringify(prompts));
+        process.stdout.write(JSON.stringify({
+          type: "tool_execution_end",
+          toolName: "mcp__mazebench__start",
+          isError: false,
+          result: { content: [{ type: "text", text: JSON.stringify({ run_id: "ext-cap-1", max_tokens: 10000, ended: false }) }] }
+        }) + "\\n");
+        process.stdout.write(JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", stopReason: "error", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } }
+        }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
+      }
+    });
+    process.stdin.on("end", () => process.exit(0));
+  `);
+
+  try {
+    const resCap = await runPiSession({
+      dataHome,
+      rootDir: ROOT_DIR,
+      sourcePiAgentDir: sourcePiDir,
+      piBin: fakePiCap,
+      model: "google-ai-ultra/gemini-3.5-flash-lite",
+      maxConsecutiveIdleNudges: 2,
+      maxTotalIdleNudges: 10,
+      quiet: true
+    });
+    assert.equal(resCap.ended, false);
+    const capPrompts = JSON.parse(fs.readFileSync(promptsCapFile, "utf8"));
+    assert.equal(capPrompts.length, 3, "Must stop after 1 initial prompt + 2 consecutive nudges");
+
+    const resErr = await runPiSession({
+      dataHome,
+      rootDir: ROOT_DIR,
+      sourcePiAgentDir: sourcePiDir,
+      piBin: fakePiErr,
+      model: "google-ai-ultra/gemini-3.5-flash-lite",
+      maxConsecutiveIdleNudges: 3,
+      quiet: true
+    });
+    assert.equal(resErr.ended, false);
+    const errPrompts = JSON.parse(fs.readFileSync(promptsErrFile, "utf8"));
+    assert.equal(errPrompts.length, 1, "Must NOT auto-nudge after stopReason=error");
+  } finally {
+    await mockServer.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
